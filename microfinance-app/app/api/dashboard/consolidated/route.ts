@@ -21,6 +21,7 @@ import { GET as getMonthlyChitProfit } from '../../chit-funds/monthly-profit/rou
 import { getActivitiesList, parseActivitiesQuery, wantsActivitiesList } from '../../../../lib/activitiesList';
 import { MAX_PAGE_SIZE } from '../../../../lib/list/types';
 import { computeAmountFlowTally } from '../../../../lib/amountFlowTally';
+import { summaryAmount } from '../../../../lib/ledgerEntries';
 import { getBalanceSummary } from '../../../../lib/balanceCalculator';
 import { auditContext } from '../../../../lib/audit/context';
 import { recordEvent } from '../../../../lib/audit/withAudit';
@@ -197,7 +198,7 @@ async function getCalendarMonth(request: NextRequest, currentUserId: number) {
       where: auctionWhere,
       orderBy: [{ createdAt: 'desc' }, { date: 'desc' }],
       take: 1000,
-      select: { amount: true },
+      select: { amount: true, entryKind: true, reversesId: true },
     }),
   ]);
 
@@ -216,7 +217,8 @@ async function getCalendarMonth(request: NextRequest, currentUserId: number) {
         }
       : null,
     chitCommission: monthProfit ? { commission: monthProfit.commission, auctionCount: monthProfit.auctionCount } : null,
-    auctionPayoutTotal: auctionPayouts.reduce((sum, t) => sum + Math.abs(t.amount ?? 0), 0),
+    // A reversed payout nets to zero (correction entries keep their sign).
+    auctionPayoutTotal: auctionPayouts.reduce((sum, t) => sum + summaryAmount(t), 0),
   });
 }
 
@@ -239,6 +241,7 @@ async function getAmountFlowTally(currentUserId: number) {
       loans,
       ledgerGroups,
       documentCharges,
+      loanEntries,
       balanceSummary,
       latestTransaction,
     ] = await Promise.all([
@@ -254,7 +257,7 @@ async function getAmountFlowTally(currentUserId: number) {
           amount: true,
           documentCharge: true,
           borrower: { select: { name: true } },
-          transaction: { select: { amount: true, date: true, createdAt: true, from_partner_id: true } },
+          transaction: { select: { id: true, amount: true, date: true, createdAt: true, from_partner_id: true } },
         },
         orderBy: { id: 'asc' },
       }),
@@ -265,8 +268,14 @@ async function getAmountFlowTally(currentUserId: number) {
       }),
       prisma.transaction.findMany({
         where: { createdById: currentUserId, type: 'DOCUMENT_CHARGE' },
-        select: { id: true, amount: true, date: true, note: true, createdAt: true, to_partner_id: true },
+        select: { id: true, amount: true, date: true, note: true, createdAt: true, to_partner_id: true, loanId: true, reversesId: true, entryKind: true },
         orderBy: [{ date: 'asc' }, { id: 'asc' }],
+      }),
+      // Every disbursement entry (original, top-ups, adjustments, reversals): per-loan sums by loanId.
+      prisma.transaction.findMany({
+        where: { createdById: currentUserId, type: 'LOAN_DISBURSEMENT' },
+        select: { id: true, amount: true, loanId: true, reversesId: true, entryKind: true },
+        orderBy: { id: 'asc' },
       }),
       getBalanceSummary(currentUserId),
       // The running total stored on the latest entry (same order as getCurrentTotalBalance).
@@ -289,6 +298,7 @@ async function getAmountFlowTally(currentUserId: number) {
       disbursementCreatedAt: loan.transaction?.createdAt ?? null,
       disbursementPartnerId: loan.transaction?.from_partner_id ?? null,
       ledgerDisbursed: loan.transaction ? loan.transaction.amount : null,
+      disbursementTransactionId: loan.transaction?.id ?? null,
     }));
 
     const tally = computeAmountFlowTally({
@@ -304,6 +314,7 @@ async function getAmountFlowTally(currentUserId: number) {
       ledgerBalance: balanceSummary.totalBalance,
       runningBalance: latestTransaction ? latestTransaction.totalBalance ?? 0 : null,
       loans: tallyLoans,
+      loanEntries,
       documentCharges: documentCharges.map(({ to_partner_id, ...c }) => ({ ...c, partnerId: to_partner_id })),
     });
 

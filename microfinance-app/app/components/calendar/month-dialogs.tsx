@@ -13,6 +13,7 @@ import { Money } from '@/components/kit/money';
 import { DateText } from '@/components/kit/date-text';
 import { transactionKeys, type TransactionRecord } from '@/lib/query/transactions';
 import { normaliseListResponse } from '@/lib/list/useListQuery';
+import { isCorrectionEntry } from '@/lib/ledgerEntries';
 import {
   ALL_MONTH_TYPES,
   cashFlowOf,
@@ -25,6 +26,9 @@ import {
 } from './month-panels';
 
 const PAGE_SIZE = 25;
+
+/** Shown amount: reversals and adjustments keep their sign (−₹30,000); other rows as before. */
+const shownAmount = (t: TransactionRecord) => (isCorrectionEntry(t) ? t.amount ?? 0 : Math.abs(t.amount ?? 0));
 
 export function MonthTransactionsDialog({
   kind,
@@ -55,8 +59,8 @@ export function MonthTransactionsDialog({
   const list = query.data && params ? normaliseListResponse<TransactionRecord>(query.data, params, 'transactions') : null;
 
   const columns: DataTableColumn<TransactionRecord>[] = [
-    { id: 'member', header: 'Member', cell: (t) => <span className="font-medium text-foreground">{extractMemberName(t.note)}</span> },
-    { id: 'amount', header: 'Amount', numeric: true, cell: (t) => <Money value={Math.abs(t.amount ?? 0)} tone="plain" /> },
+    { id: 'member', header: 'Member', cell: (t) => <span className="font-medium text-foreground">{extractMemberName(t.reversesNote ?? t.note)}</span> },
+    { id: 'amount', header: 'Amount', numeric: true, cell: (t) => <Money value={shownAmount(t)} tone="plain" /> },
     { id: 'date', header: 'Date', align: 'right', cell: (t) => <DateText value={t.date} /> },
   ];
 
@@ -84,10 +88,10 @@ export function MonthTransactionsDialog({
           renderCard={(t) => (
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
-                <p className="truncate font-medium text-foreground">{extractMemberName(t.note)}</p>
+                <p className="truncate font-medium text-foreground">{extractMemberName(t.reversesNote ?? t.note)}</p>
                 <p className="text-xs text-muted-foreground"><DateText value={t.date} /></p>
               </div>
-              <Money value={Math.abs(t.amount ?? 0)} tone="plain" className="font-semibold" />
+              <Money value={shownAmount(t)} tone="plain" className="font-semibold" />
             </div>
           )}
         />
@@ -104,7 +108,7 @@ export function CashFlowDialog({ open, onClose, stats, monthLabel }: { open: boo
     { label: 'Document Charges', amount: stats.totalDocumentCharges, inflow: true },
     { label: 'Loans Disbursed', amount: stats.totalLoanDisbursement, inflow: false },
     { label: 'Auction Payouts', amount: stats.totalAuctionPayouts, inflow: false },
-  ].filter((r) => r.amount > 0);
+  ].filter((r) => r.amount !== 0); // a month whose entries were reversed can net below zero
   return (
     <ResponsiveDialog open={open} onOpenChange={(o) => !o && onClose()} title={`Cash Flow — ${monthLabel}`} description="Money in and out this month" hideDescription>
       {rows.length === 0 ? (
@@ -124,7 +128,7 @@ export function CashFlowDialog({ open, onClose, stats, monthLabel }: { open: boo
                 <td className="py-2.5 font-medium text-foreground">{row.label}</td>
                 <td className="py-2.5 text-xs text-muted-foreground">{row.inflow ? 'Inflow' : 'Outflow'}</td>
                 <td className="py-2.5 text-right">
-                  <Money value={row.amount} tone={row.inflow ? 'inflow' : 'outflow'} />
+                  <Money value={row.amount} tone={row.inflow && row.amount > 0 ? 'inflow' : 'outflow'} />
                 </td>
               </tr>
             ))}

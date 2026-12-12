@@ -3,7 +3,7 @@ process.env.TS_NODE_COMPILER_OPTIONS = JSON.stringify({ module: 'CommonJS', jsx:
 require('ts-node/register/transpile-only');
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { computeAmountFlowTally, matchDocumentCharges } = require('../lib/amountFlowTally');
+const { computeAmountFlowTally, matchDocumentCharges, linkLoanEntries } = require('../lib/amountFlowTally');
 const { calculateTotalFinancialMetrics, calculatePeriodFinancialMetrics, loanCashGiven } = require('../lib/centralizedFinancialCalculations');
 
 const rowOf = (tally, key) => tally.rows.find((r) => r.key === key);
@@ -66,7 +66,7 @@ test('double-counted document charge: disbursement = amount − doc plus a DOCUM
   assert.equal(t.loanDetails.length, 1);
   assert.deepEqual(t.loanDetails[0], {
     id: 20, borrower: 'Sarath', amount: 20700, documentCharge: 700, cashGiven: 20000,
-    ledgerDisbursed: 20000, ledgerDocumentCharge: 700, documentChargeTransactionId: 436, difference: 700,
+    ledgerDisbursed: 20000, ledgerDocumentCharge: 700, documentChargeTransactionId: 436, hasCorrections: false, difference: 700,
   });
   assert.deepEqual(t.unmatchedDocumentCharges, []);
 });
@@ -218,6 +218,136 @@ test('document-charge matching survives a renamed borrower when the entry is lin
   ];
   const { byLoan, unmatched } = matchDocumentCharges(loans, charges);
   assert.deepEqual([byLoan.get(1).id, byLoan.get(2).id, unmatched.length], [11, 12, 0]);
+});
+
+// ---------------------------------------------------------------------------
+// Ledger corrections (lib/ledger): entries linked to their loan by Transaction.loanId
+// ---------------------------------------------------------------------------
+
+// Loan #50 for Kavin: 30,000 disbursed (entry #100, linked), document charge 1,000 (entry #200).
+const kavin = (extra = {}) => ({
+  id: 50, borrower: 'Kavin', amount: 30000, documentCharge: 1000, disbursementTransactionDate: day,
+  disbursementTransactionId: 100, ledgerDisbursed: 30000, ...extra,
+});
+const disb = (id, amount, extra = {}) => ({ id, amount, loanId: 50, reversesId: null, entryKind: null, ...extra });
+const charge = (id, amount, extra = {}) => ({ id, amount, date: day, note: 'Document charge for loan to Kavin', loanId: 50, reversesId: null, entryKind: null, ...extra });
+// Book around one loan: invested 50,000; balance = 50,000 − disbursed + charges.
+const book = (loan, loanEntries, documentCharges) => {
+  const disbursed = loanEntries.reduce((s, e) => s + e.amount, 0);
+  const charges = documentCharges.reduce((s, c) => s + c.amount, 0);
+  return computeAmountFlowTally({
+    investedNet: 50000,
+    records: { contributions: 0, repayments: 0, auctionPayouts: 0, loanAmounts: loan.amount, documentCharges: loan.documentCharge },
+    ledgerByType: { LOAN_DISBURSEMENT: disbursed, DOCUMENT_CHARGE: charges },
+    ledgerBalance: 50000 - disbursed + charges,
+    runningBalance: 50000 - disbursed + charges,
+    loans: [loan],
+    loanEntries,
+    documentCharges,
+  });
+};
+
+test('top-up: the loan amount is original + top-ups, and so is the linked ledger disbursement', () => {
+  const t = book(kavin({ amount: 40000 }), [disb(100, 30000), disb(101, 10000, { entryKind: 'TOPUP' })], [charge(200, 1000)]);
+  assert.equal(t.tallied, true);
+  assert.equal(rowOf(t, 'loanDisbursements').difference, 0);
+  assert.deepEqual(t.loanDetails, []);
+
+  // Without the top-up entry (an edit that changed only the record), the loan shows the gap.
+  const gap = book(kavin({ amount: 40000 }), [disb(100, 30000)], [charge(200, 1000)]);
+  assert.equal(rowOf(gap, 'loanDisbursements').difference, 10000);
+  assert.deepEqual(gap.loanDetails.map((l) => [l.id, l.ledgerDisbursed, l.difference, l.hasCorrections]), [[50, 30000, 10000, false]]);
+});
+
+test('adjustments up and down are summed into the loan\'s disbursement and document charge', () => {
+  const up = book(kavin({ amount: 40000, documentCharge: 1500 }),
+    [disb(100, 30000), disb(102, 10000, { entryKind: 'ADJUSTMENT' })],
+    [charge(200, 1000), charge(201, 500, { entryKind: 'ADJUSTMENT' })]);
+  assert.equal(up.tallied, true);
+  assert.deepEqual(up.loanDetails, []);
+
+  const down = book(kavin({ amount: 25000, documentCharge: 800 }),
+    [disb(100, 30000), disb(102, -5000, { entryKind: 'ADJUSTMENT' })],
+    [charge(200, 1000), charge(201, -200, { entryKind: 'ADJUSTMENT' })]);
+  assert.equal(down.tallied, true);
+  assert.deepEqual(down.loanDetails, []);
+  assert.equal(rowOf(down, 'loanDisbursements').ledger, 25000);
+  assert.equal(rowOf(down, 'documentCharges').ledger, 800);
+});
+
+test('reversal pairs net to zero; a re-posted disbursement counts once', () => {
+  // Disbursement date changed: #100 reversed by #103, then posted again as #104.
+  const entries = [disb(100, 30000), disb(103, -30000, { reversesId: 100, entryKind: 'REVERSAL' }), disb(104, 30000)];
+  const t = book(kavin(), entries, [charge(200, 1000)]);
+  assert.equal(t.tallied, true);
+  assert.deepEqual(t.loanDetails, []);
+  assert.deepEqual(linkLoanEntries([kavin()], entries, []).disbursed.get(50), { amount: 30000, ids: [100, 103, 104], corrections: true });
+
+  // Same, with an original that was never linked (no loanId): found through Loan.transactionId,
+  // and its reversal through reversesId.
+  const unlinked = [disb(100, 30000, { loanId: null }), disb(103, -30000, { loanId: null, reversesId: 100, entryKind: 'REVERSAL' }), disb(104, 30000)];
+  assert.equal(linkLoanEntries([kavin()], unlinked, []).disbursed.get(50).amount, 30000);
+
+  // Document charge reversed and entered again at the corrected amount.
+  const charges = [charge(200, 1000), charge(205, -1000, { reversesId: 200, entryKind: 'REVERSAL' }), charge(206, 1200)];
+  const t2 = book(kavin({ documentCharge: 1200 }), [disb(100, 30000)], charges);
+  assert.equal(t2.tallied, true);
+  assert.deepEqual(t2.loanDetails, []);
+  assert.deepEqual(t2.unmatchedDocumentCharges, []);
+});
+
+test('a fully reversed loan entry shows a mismatch with a zero ledger amount, not "no entry"', () => {
+  const t = book(kavin(), [disb(100, 30000), disb(103, -30000, { reversesId: 100, entryKind: 'REVERSAL' })], [charge(200, 1000)]);
+  assert.deepEqual(t.loanDetails.map((l) => [l.ledgerDisbursed, l.ledgerDocumentCharge, l.difference, l.hasCorrections]), [[0, 1000, 30000, true]]);
+});
+
+test('a linked document charge that differs from the loan\'s charge is listed', () => {
+  const t = book(kavin(), [disb(100, 30000)], [charge(200, 500)]);
+  assert.deepEqual(t.loanDetails.map((l) => [l.id, l.ledgerDocumentCharge, l.documentChargeTransactionId, l.difference]), [[50, 500, 200, -500]]);
+});
+
+test('without linked entries the loan falls back to Loan.transaction and the matcher', () => {
+  // Older data: no loanId anywhere; the disbursement entry is not in loanEntries (another type).
+  const loan = kavin({ disbursementTransactionId: 99 });
+  const t = book(loan, [], [charge(200, 1000, { loanId: null })]);
+  // ledgerByType from the helper is 0 here; the loan detail still uses Loan.transaction's amount.
+  assert.deepEqual(t.loanDetails, []);
+  assert.deepEqual(t.unmatchedDocumentCharges, []);
+  const linked = linkLoanEntries([loan], [], [charge(200, 1000, { loanId: null })]);
+  assert.deepEqual(linked.disbursed.get(50), { amount: 30000, ids: [99], corrections: false });
+  assert.equal(linked.documentCharges.size, 0);
+  assert.deepEqual(linked.unlinkedCharges.map((c) => c.id), [200]);
+});
+
+test('unlinked reversal pairs never reach the matcher; linked loans are left out of matching', () => {
+  const loans = [
+    kavin({ id: 1, borrower: 'Sarath', disbursementTransactionId: 11, documentCharge: 0, amount: 20000 }),
+    kavin({ id: 2, borrower: 'Sarath', disbursementTransactionId: 12, documentCharge: 700, amount: 20700 }),
+    kavin({ id: 3, borrower: 'Sarath', disbursementTransactionId: 13, documentCharge: 700, amount: 20700 }),
+  ];
+  const charges = [
+    // A hand-entered charge and its reversal: they net to zero and belong to no loan.
+    { id: 30, amount: 700, date: day, note: 'Document charge for loan to Sarath', loanId: null, reversesId: null },
+    { id: 31, amount: -700, date: day, note: 'Reversal of #30: duplicate', loanId: null, reversesId: 30, entryKind: 'REVERSAL' },
+    // Loan 3's charge is linked; loan 2's is not, and would be ambiguous with loan 3 by name alone.
+    { id: 32, amount: 700, date: day, note: 'Document charge for loan to Sarath', loanId: 3, reversesId: null },
+    { id: 33, amount: 700, date: day, note: 'Document charge for loan to Sarath', loanId: null, reversesId: null },
+  ];
+  const linked = linkLoanEntries(loans, [disb(11, 20000, { loanId: 1 }), disb(12, 20700, { loanId: 2 }), disb(13, 20700, { loanId: 3 })], charges);
+  assert.deepEqual([...linked.documentCharges.keys()], [3]);
+  assert.deepEqual(linked.unlinkedCharges.map((c) => c.id), [33]);
+  const t = computeAmountFlowTally({
+    investedNet: 100000,
+    records: { contributions: 0, repayments: 0, auctionPayouts: 0, loanAmounts: 61400, documentCharges: 1400 },
+    ledgerByType: { LOAN_DISBURSEMENT: 61400, DOCUMENT_CHARGE: 1400 },
+    ledgerBalance: 40000,
+    loans,
+    loanEntries: [disb(11, 20000, { loanId: 1 }), disb(12, 20700, { loanId: 2 }), disb(13, 20700, { loanId: 3 })],
+    documentCharges: charges,
+  });
+  assert.equal(t.tallied, true);
+  assert.deepEqual(t.loanDetails, []);
+  assert.deepEqual(t.unmatchedDocumentCharges, []);
 });
 
 test('cash outflow counts the cash given (amount − document charge); profit still counts the charge', () => {

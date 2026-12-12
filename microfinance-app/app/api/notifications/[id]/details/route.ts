@@ -58,6 +58,8 @@ export async function GET(
           partnerBalance: true,
           totalBalance: true,
           createdAt: true,
+          entryKind: true,
+          reversesId: true,
         },
       });
       entityMissing = transactions.length === 0;

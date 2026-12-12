@@ -46,6 +46,17 @@ export interface TransactionRecord {
   category?: string | null;
   partnerBalance?: number | null;
   totalBalance?: number | null;
+  /** Correction entries (lib/ledger): null for a normal entry; their amount is signed. */
+  entryKind?: 'REVERSAL' | 'ADJUSTMENT' | 'TOPUP' | null;
+  /** On a reversal: the entry it cancels. */
+  reversesId?: number | null;
+  /** On an original that was reversed: its reversal. */
+  reversedById?: number | null;
+  /** A reversal's original note (the member name is in it). */
+  reversesNote?: string | null;
+  /** Borrower / member of the record the entry is linked to (Transaction.loanId etc.). */
+  linkedMemberName?: string | null;
+  loanId?: number | null;
 }
 
 export interface PartnerSummaryRow {

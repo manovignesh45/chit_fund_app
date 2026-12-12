@@ -15,7 +15,7 @@ import { FormField } from '@/components/kit/form-field';
 import { NativeSelect } from '@/components/kit/native-select';
 import { DateRangePicker } from '@/components/kit/period-picker';
 
-export const TRANSACTION_FILTERS = ['type', 'partner', 'from', 'to', 'advType', 'advMember', 'advMemberName', 'advEntity', 'advSubType', 'txn'] as const;
+export const TRANSACTION_FILTERS = ['type', 'partner', 'from', 'to', 'advType', 'advMember', 'advMemberName', 'advEntity', 'advSubType', 'txn', 'hideReversed'] as const;
 export type TransactionFilter = (typeof TRANSACTION_FILTERS)[number];
 type Filter = TransactionFilter;
 const ADVANCED: Filter[] = ['advType', 'advMember', 'advMemberName', 'advEntity', 'advSubType'];

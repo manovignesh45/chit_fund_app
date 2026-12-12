@@ -627,9 +627,11 @@ export function buildItrReport(input: ItrReportInput, options: ItrReportOptions)
     line.months[i] += lineAmount;
     line.records.push(record);
     if (withShared) {
+      // By the line's side, not the sign: a reversal (negative amount) of a receipt reduces the
+      // partner's receipts instead of showing up as a payment.
       const acc = partnerAcc(move.partnerId);
-      if (move.delta >= 0) acc.in += move.delta;
-      else acc.out -= move.delta;
+      if (side === 'in') acc.in += lineAmount;
+      else acc.out += lineAmount;
     }
 
     if (move.manual && move.category === 'EXPENSE') {

@@ -280,6 +280,8 @@ let lockDatabase;
     },
     // The real per-owner lock (one $executeRaw on the transaction client, counted by the mock above).
     "../../../lib/ledger/lock": load("lib/ledger/lock.ts"),
+    // Pure read-side helpers (signed amounts in the email export's summary, hide-reversed filter).
+    "../../../lib/ledgerEntries": load("lib/ledgerEntries.ts"),
   }, { URL, Date });
   const today = new Date().toISOString().slice(0, 10);
   const post = (body) =>

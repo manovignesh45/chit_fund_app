@@ -1,4 +1,5 @@
 import prisma from './prisma';
+import { withoutReversedPairs } from './ledgerEntries';
 
 export interface TransactionWhereClause {
   createdById: number;
@@ -19,6 +20,8 @@ export async function buildTransactionWhereClause(
     advSubType?: string;
     /** Free-text search (list contract `q`): note, partner names, performer. Optional. */
     q?: string | null;
+    /** Leave out both entries of every reversal pair (decision D2 toggle; default: shown). */
+    hideReversed?: boolean;
   }
 ): Promise<TransactionWhereClause> {
   const where: TransactionWhereClause = {
@@ -35,7 +38,8 @@ export async function buildTransactionWhereClause(
     advMember,
     advEntity,
     advSubType,
-    q
+    q,
+    hideReversed
   } = filters;
 
   // Advanced filter logic: apply each filter independently
@@ -61,16 +65,19 @@ export async function buildTransactionWhereClause(
         // For loan-related transactions, we need to check:
         // 1. Direct loan relation (for disbursements)
         // 2. Repayment relation where repayment belongs to the loan (for repayments)
+        // 3. Entries linked by Transaction.loanId (the original disbursement, top-ups,
+        //    adjustments, reversals and the document charge); the type filter above applies.
         loanConditions.OR = [
           { loan: { id: loanId } }, // Direct loan relation (disbursements)
-          { repayment: { loanId: loanId } } // Repayment relation (repayments)
+          { repayment: { loanId: loanId } }, // Repayment relation (repayments)
+          { loanId } // Many-to-one ledger link
         ];
         
         // If filtering by specific subtype, adjust the OR conditions
         if (advSubType === 'disbursement') {
-          loanConditions.OR = [{ loan: { id: loanId } }];
+          loanConditions.OR = [{ loan: { id: loanId } }, { loanId }];
         } else if (advSubType === 'repayment') {
-          loanConditions.OR = [{ repayment: { loanId: loanId } }];
+          loanConditions.OR = [{ repayment: { loanId: loanId } }, { loanId }];
         }
       }
       
@@ -297,6 +304,11 @@ export async function buildTransactionWhereClause(
         ],
       },
     ];
+  }
+
+  // Hide reversed pairs: also with AND, so it never replaces an OR built above.
+  if (hideReversed) {
+    where.AND = [...(Array.isArray(where.AND) ? where.AND : []), withoutReversedPairs()];
   }
 
   // Filter by date range

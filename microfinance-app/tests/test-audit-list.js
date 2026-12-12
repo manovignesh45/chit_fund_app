@@ -209,6 +209,36 @@ test('headlines: describeEvent / eventSentence', () => {
   assert.equal(fmt.capitalize('deleted x'), 'Deleted x');
 });
 
+test('headlines: ledger corrections (reversal, adjustment, top-up)', () => {
+  const refs = { 'Loan:57': 'Ravi K' };
+  const ev = (primary) => ({ primary, rowCount: 1, children: [], refs });
+  const entry = (newData) => row({ action: 'loan.delete', tableName: 'Transaction', recordId: newData.id, operation: 'INSERT', newData });
+  const reversal = entry({ id: 456, type: 'LOAN_DISBURSEMENT', amount: -30000, entryKind: 'REVERSAL', reversesId: 123, loanId: 57 });
+  assert.equal(fmt.describeEvent(ev(reversal)), 'reversed Loan disbursement #123 on Loan #57 (Ravi K) (−₹30,000)');
+  assert.equal(fmt.describeLedgerCorrection(reversal, refs), fmt.describeEvent(ev(reversal)));
+  // After the loan is deleted the link is gone: no context, still readable.
+  const unlinked = entry({ id: 457, type: 'LOAN_REPAYMENT', amount: -2500, entryKind: 'REVERSAL', reversesId: 300, loanId: null });
+  assert.equal(fmt.describeEvent(ev(unlinked)), 'reversed Loan repayment #300 (−₹2,500)');
+  const up = entry({ id: 458, type: 'LOAN_DISBURSEMENT', amount: 10000, entryKind: 'ADJUSTMENT', loanId: 57 });
+  assert.equal(fmt.describeEvent(ev(up)), 'adjusted Loan disbursement on Loan #57 (Ravi K) by +₹10,000');
+  const down = entry({ id: 459, type: 'CHIT_CONTRIBUTION', amount: -500, entryKind: 'ADJUSTMENT', contributionId: 44 });
+  assert.equal(fmt.describeEvent(ev(down)), 'adjusted Chit contribution on Contribution #44 by −₹500');
+  const topUp = entry({ id: 460, type: 'LOAN_DISBURSEMENT', amount: 10000, entryKind: 'TOPUP', loanId: 57 });
+  assert.equal(fmt.describeEvent(ev(topUp)), 'recorded a top-up on Loan #57 (Ravi K) — ₹10,000');
+  // A normal entry and a deleted correction keep the generic wording.
+  assert.equal(fmt.describeLedgerCorrection(entry({ id: 461, type: 'LOAN_REPAYMENT', amount: 2500, entryKind: null })), null);
+  assert.equal(fmt.describeLedgerCorrection({ ...reversal, operation: 'DELETE', oldData: reversal.newData, newData: null }), null);
+  // Field labels and values for the new columns.
+  assert.equal(fmt.fieldLabel('Transaction', 'reversesId'), 'Reverses');
+  assert.equal(fmt.formatFieldValue('Transaction', 'reversesId', 123), 'Transaction #123');
+  assert.equal(fmt.fieldLabel('Transaction', 'entryKind'), 'Entry kind');
+  assert.equal(fmt.tableLabel('LoanTopUp'), 'Loan top-up');
+  // The entry's own link focuses it (and, for a reversal, the entry it cancels) on /transactions.
+  assert.equal(fmt.recordHref(reversal), '/transactions?txn=123,456');
+  assert.equal(fmt.recordHref(up), '/transactions?txn=458');
+  assert.equal(fmt.recordHrefLabel('/transactions?txn=458'), 'Open transactions');
+});
+
 test('actorDisplay: admin, partner, system, database', () => {
   assert.deepEqual(fmt.actorDisplay(row()), { name: 'Owner Olivia', badge: 'admin', kind: 'admin' });
   assert.equal(fmt.actorDisplay(row({ actorUserId: 9, actorName: 'Pat' })).kind, 'partner', 'actor ≠ owner');

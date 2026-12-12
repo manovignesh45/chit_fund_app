@@ -2,10 +2,15 @@
 
 /**
  * Transactions (List template). List state is in the URL: q, type, partner, from, to, the
- * advanced filters (advType, advMember, advEntity, advSubType), sort, order, page,
- * pageSize, and `txn` (ids from a notification). Search, filters and sort run on the
- * server over the whole dataset; the partner summary, the period's collections and the
- * exports follow the same filters. "Record transaction" opens the entry form in a dialog.
+ * advanced filters (advType, advMember, advEntity, advSubType), hideReversed, sort, order,
+ * page, pageSize, and `txn` (ids from a notification, or a reversal pair). Search, filters and
+ * sort run on the server over the whole dataset; the partner summary, the period's collections
+ * and the exports follow the same filters. "Record transaction" opens the entry form in a dialog.
+ *
+ * Corrections (lib/ledger) are shown, not hidden (decision D2): a reversal carries "Reversal of
+ * #id", the entry it cancels "Reversed by #id" with its amount struck through, and either badge
+ * jumps to the pair; adjustments and top-ups have their own badge. Amounts keep their sign.
+ * "Hide reversed pairs" leaves both entries of every pair out, on the server.
  */
 import * as React from 'react';
 import dynamic from 'next/dynamic';
@@ -23,10 +28,13 @@ import { invalidateTransactions, TRANSACTIONS, transactionWrites, type Transacti
 import { buildTransactionFilterParams, type TransactionFilters } from '../../lib/transactionFilterUtils';
 import { TRANSACTION_TYPES_CONFIG } from '../../config/config';
 import { recordAmountCategoryLabel } from '../../lib/transactionValidation';
+import { entryKindLabel } from '../../lib/ledgerEntries';
 import { usePartner } from '../contexts/PartnerContext';
 
 import { Button } from '@/components/ui/button';
+import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Switch } from '@/components/ui/switch';
 import { ConfirmDialog } from '@/components/kit/confirm-dialog';
 import { DataTable, type DataTableColumn } from '@/components/kit/data-table';
 import { DateText } from '@/components/kit/date-text';
@@ -113,6 +121,52 @@ function extractMemberName(note?: string | null): string {
   return '-';
 }
 
+/** Member of a row: a correction entry names its linked record's member, a reversal its original's. */
+function memberOf(t: TransactionRecord): string {
+  if (t.entryKind && t.linkedMemberName) return t.linkedMemberName;
+  return extractMemberName(t.reversesNote ?? t.note);
+}
+
+const BADGE = 'inline-flex shrink-0 items-center whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium';
+const LINK_BADGE = cn(BADGE, 'underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring');
+
+/** Show both entries of a reversal pair (the `txn` focus list). */
+type JumpToPair = (ids: number[]) => void;
+
+/**
+ * Correction badges: "Reversal of #id" on a reversal, "Reversed by #id" on the entry it cancels
+ * (each jumps to the pair), "Adjustment" and "Top-up". Nothing for a normal entry.
+ */
+function EntryBadges({ t, onJump, className }: { t: TransactionRecord; onJump: JumpToPair; className?: string }) {
+  const badges: React.ReactNode[] = [];
+  if (t.entryKind === 'REVERSAL' || t.reversesId) {
+    badges.push(
+      t.reversesId ? (
+        <button key="rev" type="button" className={cn(LINK_BADGE, 'border-border bg-transparent text-muted-foreground')} onClick={() => onJump([t.reversesId as number, t.id])} title="Show this entry and the one it reverses">
+          Reversal of #{t.reversesId}
+        </button>
+      ) : (
+        <span key="rev" className={cn(BADGE, 'border-border bg-transparent text-muted-foreground')}>Reversal</span>
+      )
+    );
+  } else if (t.entryKind === 'ADJUSTMENT' || t.entryKind === 'TOPUP') {
+    badges.push(
+      <span key="kind" className={cn(BADGE, t.entryKind === 'TOPUP' ? 'border-info-border bg-info-subtle text-info-text' : 'border-warning-border bg-warning-subtle text-warning-text')}>
+        {entryKindLabel(t.entryKind)}
+      </span>
+    );
+  }
+  if (t.reversedById) {
+    badges.push(
+      <button key="reversed" type="button" className={cn(LINK_BADGE, 'border-transparent bg-muted text-muted-foreground')} onClick={() => onJump([t.id, t.reversedById as number])} title="Show this entry and its reversal">
+        Reversed by #{t.reversedById}
+      </button>
+    );
+  }
+  if (!badges.length) return null;
+  return <span className={cn('inline-flex flex-wrap items-center gap-1', className)}>{badges}</span>;
+}
+
 function getCrDr(t: TransactionRecord, partner: string | null): 'Credit' | 'Debit' | '-' {
   if (t.type === 'PARTNER_TO_PARTNER') {
     if (t.from_partner && !t.to_partner) return 'Debit';
@@ -153,12 +207,24 @@ function getPartnerName(t: TransactionRecord, partner: string | null): string {
   return t.action_performer || '-';
 }
 
+/**
+ * Amount with its sign (a reversal reads "-₹30,000") and the Credit/Debit side of its type. An
+ * entry that was reversed is struck through; a reversal is muted. Only a positive credit is green.
+ */
 function AmountCell({ t, partner }: { t: TransactionRecord; partner: string | null }) {
   const side = getCrDr(t, partner);
+  const reversed = !!t.reversedById;
+  const reversal = t.entryKind === 'REVERSAL' || !!t.reversesId;
+  const inflow = side === 'Credit' && t.amount > 0 && !reversed && !reversal;
   return (
     <div className="text-right">
-      <Money value={t.amount} tone={side === 'Credit' ? 'inflow' : 'plain'} className="font-semibold" />
-      <div className="text-[11px] font-normal uppercase tracking-wide text-muted-foreground">{side}</div>
+      <Money
+        value={t.amount}
+        tone={inflow ? 'inflow' : 'plain'}
+        className={cn('font-semibold', reversed && 'text-muted-foreground line-through', reversal && 'text-muted-foreground')}
+        aria-label={reversed ? `${t.amount} (reversed)` : undefined}
+      />
+      <div className="text-[11px] font-normal uppercase tracking-wide text-muted-foreground">{reversal ? `${side} · reversal` : side}</div>
     </div>
   );
 }
@@ -189,6 +255,7 @@ function Transactions() {
     if (p.from) out.startDate = p.from;
     if (p.to) out.endDate = p.to;
     if (p.q) out.q = p.q;
+    if (p.hideReversed) out.hideReversed = '1';
     for (const name of ['advType', 'advMember', 'advEntity', 'advSubType'] as const) if (p[name]) out[name] = p[name] as string;
     return out;
   }, [p]);
@@ -231,6 +298,7 @@ function Transactions() {
     advMember: p.advMember ?? '',
     advEntity: p.advEntity ?? '',
     advSubType: p.advSubType ?? '',
+    hideReversed: !!p.hideReversed,
   };
 
   const exportExcel = () => {
@@ -247,6 +315,10 @@ function Transactions() {
   };
 
   const setFilter = (patch: ListPatch<Filter>) => list.setParams({ ...patch, txn: null });
+  const jumpToPair: JumpToPair = (ids) => {
+    setDetail(null);
+    list.setParams({ txn: [...new Set(ids)].join(',') });
+  };
 
   const columns: DataTableColumn<TransactionRecord>[] = [
     {
@@ -267,6 +339,7 @@ function Transactions() {
       cell: (t) => (
         <div className="min-w-0">
           <div className="whitespace-nowrap font-medium text-foreground">{typeLabel(t.type)}</div>
+          <EntryBadges t={t} onJump={jumpToPair} className="mt-0.5" />
           {isManualEntry(t) ? (
             <div className="flex max-w-[16rem] items-center gap-1.5 text-xs text-muted-foreground">
               <CategoryBadge t={t} />
@@ -278,7 +351,7 @@ function Transactions() {
         </div>
       ),
     },
-    { id: 'member', header: 'Member', cell: (t) => <span className="whitespace-nowrap">{isManualEntry(t) ? '-' : extractMemberName(t.note)}</span> },
+    { id: 'member', header: 'Member', cell: (t) => <span className="whitespace-nowrap">{isManualEntry(t) ? '-' : memberOf(t)}</span> },
     { id: 'partner', header: 'Partner', hideBelow: 'lg', cell: (t) => <span className="whitespace-nowrap">{getPartnerName(t, partner)}</span> },
     { id: 'amount', header: 'Amount', numeric: true, sortable: true, cell: (t) => <AmountCell t={t} partner={partner} /> },
     { id: 'partnerBalance', header: 'Partner balance', numeric: true, sortable: true, hideBelow: 'xl', cell: (t) => (t.partnerBalance == null ? <span className="text-muted-foreground">-</span> : <Money value={t.partnerBalance} tone="plain" />) },
@@ -295,6 +368,7 @@ function Transactions() {
     if (name === 'advMember') return `Member: ${p.advMemberName || `#${value}`}`;
     if (name === 'advEntity') return `${p.advType === 'loan' ? 'Loan' : 'Chit fund'} #${value}`;
     if (name === 'advSubType') return `Subtype: ${value}`;
+    if (name === 'hideReversed') return 'Reversed pairs hidden';
     return null;
   };
   const chips = list.activeFilters
@@ -360,7 +434,7 @@ function Transactions() {
       {focusIds ? (
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-info-border bg-info-subtle px-4 py-3">
           <p className="text-sm text-info-text">
-            Showing the transaction{focusIds.includes(',') ? 's' : ''} from a notification (#{focusIds.split(',').join(', #')}). Filters are ignored.
+            Showing only transaction{focusIds.includes(',') ? 's' : ''} #{focusIds.split(',').join(', #')}. Filters are ignored.
           </p>
           <Button variant="outline" size="sm" onClick={() => list.setParams({ txn: null })}>
             Show all transactions
@@ -395,6 +469,14 @@ function Transactions() {
             }}
             options={SORT_OPTIONS}
           />
+        }
+        actions={
+          <div className="flex items-center gap-2">
+            <Switch id="transactions-hide-reversed" checked={!!p.hideReversed} disabled={!!focusIds} onCheckedChange={(on) => setFilter({ hideReversed: on ? '1' : null })} />
+            <Label htmlFor="transactions-hide-reversed" className="whitespace-nowrap text-sm font-normal">
+              Hide reversed pairs
+            </Label>
+          </div>
         }
         chips={<FilterChips chips={chips} onClearAll={list.clearFilters} />}
         resultSummary={meta ? `${formatRange(meta.page, meta.pageSize, meta.totalCount)}${p.from || p.to ? ` · ${describePeriod(p.from, p.to)}` : ''}` : null}
@@ -447,9 +529,10 @@ function Transactions() {
                 <p className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
                   {typeLabel(t.type)}
                   <CategoryBadge t={t} />
+                  <EntryBadges t={t} onJump={jumpToPair} />
                 </p>
                 <p className="truncate text-xs text-muted-foreground">
-                  {isManualEntry(t) ? manualReason(t.note) || 'No reason recorded' : extractMemberName(t.note)} · {getPartnerName(t, partner)}
+                  {isManualEntry(t) ? manualReason(t.note) || 'No reason recorded' : memberOf(t)} · {getPartnerName(t, partner)}
                 </p>
               </div>
               <AmountCell t={t} partner={partner} />
@@ -491,6 +574,9 @@ function Transactions() {
           <DescriptionList
             items={[
               { label: 'Amount', value: <AmountCell t={detail} partner={partner} /> },
+              ...(detail.entryKind || detail.reversesId || detail.reversedById
+                ? [{ label: 'Entry', value: <EntryBadges t={detail} onJump={jumpToPair} />, hint: detail.reversesId || detail.reversedById ? 'Select the badge to show both entries of the pair.' : undefined }]
+                : []),
               { label: 'Date', value: <DateText value={detail.date} /> },
               { label: 'Recorded', value: <DateText value={detail.createdAt} withTime /> },
               { label: 'Partner', value: getPartnerName(detail, partner) },

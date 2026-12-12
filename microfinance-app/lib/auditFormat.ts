@@ -9,6 +9,7 @@
  * are to_jsonb() of the full row, so timestamps arrive as "2026-11-06T00:00:00" (UTC, no zone).
  */
 import { formatDate, formatMoney } from './format';
+import { ledgerTypeLabel } from './ledgerEntries';
 
 export type AuditOperation = 'INSERT' | 'UPDATE' | 'DELETE' | 'SNAPSHOT' | 'EVENT';
 export type AuditSource = 'app' | 'system' | 'db';
@@ -148,7 +149,7 @@ export const AUDIT_PSEUDO_ACTORS = { system: 'system', database: 'db' } as const
 export const AUDITED_TABLES = [
   'Transaction', 'Loan', 'ChitFund', 'Repayment', 'Contribution', 'Auction', 'Member', 'GlobalMember',
   'AuctionBooking', 'ChitFundFixedAmount', 'ChitFundTemplate', 'PaymentSchedule', 'Partner', 'User',
-  'LoanRecoveryEvent',
+  'LoanRecoveryEvent', 'LoanTopUp',
 ] as const;
 
 /**
@@ -180,6 +181,7 @@ export const TABLE_ENTITY: Record<string, AuditEntity> = {
   Loan: 'loan',
   PaymentSchedule: 'loan',
   LoanRecoveryEvent: 'loan',
+  LoanTopUp: 'loan',
   Repayment: 'repayment',
   ChitFund: 'chitfund',
   ChitFundFixedAmount: 'chitfund',
@@ -321,6 +323,7 @@ export const TABLE_LABELS: Record<string, string> = {
   Partner: 'Partner',
   User: 'User',
   LoanRecoveryEvent: 'Recovery event',
+  LoanTopUp: 'Loan top-up',
   _event: 'Event',
 };
 
@@ -340,6 +343,7 @@ const PLURAL: Record<string, string> = {
   Partner: 'partners',
   User: 'users',
   LoanRecoveryEvent: 'recovery events',
+  LoanTopUp: 'loan top-ups',
   _event: 'events',
 };
 
@@ -362,6 +366,9 @@ export const FK_TABLES: Record<string, string> = {
   borrowerId: 'GlobalMember',
   transactionId: 'Transaction',
   balanceContributionId: 'Contribution',
+  contributionId: 'Contribution',
+  auctionId: 'Auction',
+  reversesId: 'Transaction',
   templateId: 'ChitFundTemplate',
   collected_by_id: 'Partner',
   entered_by_id: 'Partner',
@@ -474,7 +481,12 @@ const TABLE_FIELD_LABELS: Record<string, Record<string, string>> = {
     from_partner_id: 'From partner',
     to_partner_id: 'To partner',
     balanceContributionId: 'Balance of contribution',
+    entryKind: 'Entry kind',
+    reversesId: 'Reverses',
+    contributionId: 'Contribution',
+    auctionId: 'Auction',
   },
+  LoanTopUp: { partnerId: 'Paid by' },
   PaymentSchedule: { dueDate: 'Due date', actualPaymentDate: 'Paid on' },
   Partner: { code: 'Code', isActive: 'Active' },
   User: { role: 'Role', partnerId: 'Partner', dataOwnerId: 'Organisation owner', password: 'Password' },
@@ -644,7 +656,7 @@ export function actorDisplay(row: Pick<AuditRow, 'source' | 'actorName' | 'actor
 
 // ───────────────────────────────────────────────────────────── headline
 
-const CHILD_TABLES = new Set(['Repayment', 'Contribution', 'Auction', 'Member', 'AuctionBooking', 'ChitFundFixedAmount', 'PaymentSchedule', 'LoanRecoveryEvent']);
+const CHILD_TABLES = new Set(['Repayment', 'Contribution', 'Auction', 'Member', 'AuctionBooking', 'ChitFundFixedAmount', 'PaymentSchedule', 'LoanRecoveryEvent', 'LoanTopUp']);
 
 const EXPORT_LABELS: Record<string, string> = {
   loans: 'loans',
@@ -721,7 +733,37 @@ function parentContext(row: AuditRow, refs: AuditRefs): string {
   let text = detail ? ` (${detail})` : '';
   if (data.loanId != null && row.tableName !== 'Loan') text += ` on ${refLabel('Loan', data.loanId, refs)}`;
   else if (data.chitFundId != null && row.tableName !== 'ChitFund') text += ` in ${refLabel('ChitFund', data.chitFundId, refs)}`;
+  else if (row.tableName === 'Transaction' && data.contributionId != null) text += ` on ${refLabel('Contribution', data.contributionId, refs)}`;
+  else if (row.tableName === 'Transaction' && data.auctionId != null) text += ` on ${refLabel('Auction', data.auctionId, refs)}`;
   return text;
+}
+
+/** Signed money for a headline: "+₹10,000" / "−₹5,000" (a real minus sign). */
+function signedMoney(value: unknown): string {
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n)) return String(value);
+  return formatMoney(n, { decimals: Number.isInteger(n) ? 0 : 2, signed: true }).replace(/^-/, '\u2212');
+}
+
+/**
+ * A new ledger correction entry (lib/ledger), or null for any other row:
+ *   REVERSAL   "reversed Loan disbursement #123 on Loan #57 (Ravi K) (−₹30,000)"
+ *   ADJUSTMENT "adjusted Loan disbursement on Loan #57 (Ravi K) by +₹10,000"
+ *   TOPUP      "recorded a top-up on Loan #57 (Ravi K) — ₹10,000"
+ */
+export function describeLedgerCorrection(row: Pick<AuditRow, 'tableName' | 'operation' | 'oldData' | 'newData'>, refs: AuditRefs = {}): string | null {
+  if (row.tableName !== 'Transaction' || row.operation !== 'INSERT') return null;
+  const data = rowData(row);
+  const kind = data.entryKind;
+  if (kind !== 'REVERSAL' && kind !== 'ADJUSTMENT' && kind !== 'TOPUP') return null;
+  const context = parentContext(row as AuditRow, refs);
+  const type = ledgerTypeLabel(str(data.type));
+  if (kind === 'REVERSAL') {
+    const original = data.reversesId != null ? ` #${data.reversesId}` : '';
+    return `reversed ${type}${original}${context} (${signedMoney(data.amount)})`;
+  }
+  if (kind === 'ADJUSTMENT') return `adjusted ${type}${context} by ${signedMoney(data.amount)}`;
+  return `recorded a top-up${context} — ${formatFieldValue('Transaction', 'amount', data.amount, refs)}`;
 }
 
 /**
@@ -805,6 +847,8 @@ export function describeEvent(event: Pick<AuditEvent, 'primary' | 'rowCount' | '
     if (verb) return `${verb} ${row.tableName === 'Loan' ? target : refLabel('Loan', data.loanId, refs)}`;
   }
 
+  const correction = describeLedgerCorrection(row, refs);
+  if (correction) return correction;
   if (row.operation === 'INSERT') {
     const verb = row.tableName === 'Transaction' ? 'recorded' : CHILD_TABLES.has(row.tableName) ? 'added' : 'created';
     return `${verb} ${target}${context}${amount}`;
@@ -884,7 +928,9 @@ export function recordHref(row: Pick<AuditRow, 'tableName' | 'recordId' | 'opera
     case 'ChitFundTemplate':
       return id(row.recordId) ? `/chit-fund-templates/${row.recordId}` : null;
     case 'Transaction':
-      return '/transactions';
+      // The entry itself (the list's `txn` focus); a reversal also shows the entry it cancels.
+      if (!id(row.recordId)) return '/transactions';
+      return `/transactions?txn=${id(data.reversesId) ? `${data.reversesId},` : ''}${row.recordId}`;
     case 'Partner':
       return '/partners';
     case 'User':
@@ -900,7 +946,7 @@ export function recordHrefLabel(href: string): string {
   if (href.startsWith('/chit-funds/')) return 'Open chit fund';
   if (href.startsWith('/members/')) return 'Open member';
   if (href.startsWith('/chit-fund-templates/')) return 'Open template';
-  if (href === '/transactions') return 'Open transactions';
+  if (href === '/transactions' || href.startsWith('/transactions?')) return 'Open transactions';
   if (href === '/partners') return 'Open partners';
   if (href === '/users') return 'Open users';
   return 'Open';

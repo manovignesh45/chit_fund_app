@@ -15,6 +15,7 @@ import { buildMeta, MAX_PAGE_SIZE } from '../../../lib/list/types';
 import { auditContext, type AuditContext } from '../../../lib/audit/context';
 import { recordEvent, setAuditContext, withAudit } from '../../../lib/audit/withAudit';
 import { lockPartnerBalances } from '../../../lib/ledger/lock';
+import { entryKindLabel, parseHideReversed, summaryAmount } from '../../../lib/ledgerEntries';
 
 /** Sort keys accepted by the list (list contract); anything else keeps the legacy order. */
 const TRANSACTION_SORTS = {
@@ -78,7 +79,8 @@ export async function GET(request: NextRequest) {
       advMember,
       advEntity,
       advSubType,
-      q: list.q
+      q: list.q,
+      hideReversed: parseHideReversed(searchParams.get('hideReversed'))
     });
 
     // Focus on specific transactions (e.g. opened from a notification)
@@ -113,11 +115,26 @@ export async function GET(request: NextRequest) {
         loan: true,
         contribution: { include: { member: true } },
         auction: { include: { winner: true } },
+        // Reversal pairs (both directions) and the record a correction entry belongs to.
+        reversedBy: { select: { id: true } },
+        reverses: { select: { note: true } },
+        ledgerLoan: { select: { borrower: { select: { name: true } } } },
+        ledgerContribution: { select: { member: { select: { globalMember: { select: { name: true } } } } } },
+        ledgerAuction: { select: { winner: { select: { globalMember: { select: { name: true } } } } } },
       },
     });
 
+    const rows = transactions.map(({ reversedBy, reverses, ledgerLoan, ledgerContribution, ledgerAuction, ...t }) => ({
+      ...t,
+      reversedById: reversedBy?.id ?? null,
+      // A reversal's own note is "Reversal of #id: reason"; the member name is in the original's.
+      reversesNote: reverses?.note ?? null,
+      linkedMemberName:
+        ledgerLoan?.borrower?.name ?? ledgerContribution?.member?.globalMember?.name ?? ledgerAuction?.winner?.globalMember?.name ?? null,
+    }));
+
     return NextResponse.json({
-      transactions,
+      transactions: rows,
       totalCount,
       page: validPage,
       pageSize: validPageSize,
@@ -570,7 +587,8 @@ async function handleEmailExport(request: NextRequest) {
       advMember,
       advEntity,
       advSubType,
-      q
+      q,
+      hideReversed
     } = body;
 
     if (!recipients || recipients.length === 0) {
@@ -603,7 +621,8 @@ async function handleEmailExport(request: NextRequest) {
       advMember,
       advEntity,
       advSubType,
-      q
+      q,
+      hideReversed: hideReversed === true || parseHideReversed(typeof hideReversed === 'string' ? hideReversed : null)
     });
 
     // Get transactions
@@ -630,6 +649,7 @@ async function handleEmailExport(request: NextRequest) {
         },
         fromPartner: true,
         toPartner: true,
+        reversedBy: { select: { id: true } },
       },
     });
 
@@ -791,7 +811,8 @@ async function handleEmailExport(request: NextRequest) {
 
     // Process each transaction for summary calculations
     for (const transaction of transactions) {
-      const amount = Math.abs(transaction.amount || 0);
+      // Reversals and adjustments keep their sign, so they net against their type.
+      const amount = summaryAmount(transaction);
       const signedAmount = transaction.amount || 0;
 
       // Categorize by transaction type
@@ -937,6 +958,9 @@ async function handleEmailExport(request: NextRequest) {
           ? stripRupee(transaction.totalBalance)
           : '-',
         'Category': transaction.type === 'RECORD_AMOUNT' ? recordAmountCategoryLabel(transaction.category) : '-',
+        'Entry Kind': entryKindLabel(transaction.entryKind) ?? (transaction.reversedBy ? 'Reversed' : '-'),
+        'Reverses': transaction.reversesId ? `#${transaction.reversesId}` : '-',
+        'Reversed By': transaction.reversedBy ? `#${transaction.reversedBy.id}` : '-',
         'Note': transaction.note || '-',
       };
     });
@@ -992,6 +1016,9 @@ async function handleEmailExport(request: NextRequest) {
       { width: 18 }, // Partner Balance
       { width: 18 }, // Total Balance
       { width: 20 }, // Category
+      { width: 12 }, // Entry Kind
+      { width: 10 }, // Reverses
+      { width: 12 }, // Reversed By
       { width: 30 }  // Note
     ];
 

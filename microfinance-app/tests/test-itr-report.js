@@ -373,6 +373,35 @@ test('a partner transfer stored as two rows (debit: from only, credit: to only) 
   ]);
 });
 
+test('reversal pairs and adjustments (negative amounts) net against their own line and partner side', () => {
+  // lib/ledger: a reversal has the same type and partners as its original, a negative amount and
+  // the original's date; a downward adjustment is a negative amount of the same type.
+  const extra = [
+    tx(901, 'LOAN_REPAYMENT', D('2025-09-01'), 2500, { to_partner_id: 1 }),
+    tx(902, 'LOAN_REPAYMENT', D('2025-09-01'), -2500, { to_partner_id: 1, reversesId: 901, entryKind: 'REVERSAL' }),
+    tx(903, 'LOAN_DISBURSEMENT', D('2025-10-01'), 30000, { from_partner_id: 2 }),
+    tx(904, 'LOAN_DISBURSEMENT', D('2025-10-01'), -30000, { from_partner_id: 2, reversesId: 903, entryKind: 'REVERSAL' }),
+    credit(905, D('2025-11-05'), 700, 'CAPITAL_IN', 'capital', 2),
+    credit(906, D('2025-11-05'), -700, 'CAPITAL_IN', 'Reversal of #905: typo', 2),
+  ];
+  const plain = build(2025, 'FY');
+  const withPairs = build(2025, 'FY', 'all', AS_OF, { ...input, transactions: [...transactions, ...extra] });
+  assert.deepEqual(figures(withPairs), figures(plain));
+  const partnerRows = (r) => r.cashFlow.partners.map((p) => JSON.stringify(p));
+  assert.deepEqual(partnerRows(withPairs), partnerRows(plain), 'partner receipts / payments unchanged by a pair');
+  assertMonthsSum(withPairs, 'with reversal pairs');
+
+  // A downward adjustment reduces its line (and the partner's payments), never adds a receipt.
+  const adjusted = build(2025, 'FY', 'all', AS_OF, {
+    ...input,
+    transactions: [...transactions, tx(907, 'LOAN_DISBURSEMENT', D('2025-04-05'), -1000, { from_partner_id: 1, entryKind: 'ADJUSTMENT' })],
+  });
+  assert.equal(paise(cash(adjusted, 'loanDisbursements').total), paise(cash(plain, 'loanDisbursements').total) - paise(1000));
+  assert.equal(paise(adjusted.cashFlow.totalReceipts.total), paise(plain.cashFlow.totalReceipts.total));
+  const ravi = (r) => r.cashFlow.partners.find((p) => p.partnerId === 1);
+  assert.equal(paise(ravi(adjusted).closing), paise(ravi(plain).closing) + paise(1000));
+});
+
 test('ledger effects agree with LEDGER_TYPE_EFFECT and calculateTransactionBalance', () => {
   const types = Object.keys(LEDGER_TYPE_EFFECT);
   const rows = [
