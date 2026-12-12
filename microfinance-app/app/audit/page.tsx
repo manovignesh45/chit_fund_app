@@ -251,7 +251,7 @@ function AuditList() {
         label="Audit log"
         columns={columns}
         rows={query.items}
-        getRowId={(e) => e.txId}
+        getRowId={(e) => e.key}
         isInitialLoading={query.isInitialLoading}
         isRefreshing={query.isRefreshing}
         error={query.error}

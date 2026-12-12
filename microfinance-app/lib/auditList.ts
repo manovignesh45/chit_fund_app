@@ -4,7 +4,8 @@
  * (getCurrentUserId). Another owner's rows never leave the database.
  *
  * EVENTS. The audit trigger writes one row per changed record; rows written by one database
- * transaction share a txId and form one user-level event (a loan delete = its Loan, Repayment,
+ * transaction share a txId and occurredAt (now()) and form one user-level event, keyed by both
+ * (eventKeyOf(): txid_current() alone can repeat after a restore into another cluster) (a loan delete = its Loan, Repayment,
  * Transaction and PaymentSchedule rows plus FK side effects). Rows of one request that used
  * several transactions (same requestId, different txIds) stay separate events. The baseline
  * SNAPSHOT rows were written by the migration in one transaction, so they are one event.
@@ -14,7 +15,7 @@
  *   1 any INSERT / DELETE · 2 any UPDATE · 3 EVENT · 4 SNAPSHOT
  *   5 FK side effects: an UPDATE that only nulled link columns (ON DELETE SET NULL), e.g.
  *     Repayment.transactionId when its Transaction was deleted. They are only ever children.
- * rankSql below is the same rule in SQL; the list pages events in Postgres (DISTINCT ON txId),
+ * rankSql below is the same rule in SQL; the list pages events in Postgres (DISTINCT ON txId, occurredAt),
  * so pagination, counts and filters are by event, never by row.
  *
  * FILTERS (all optional; events match on their primary row unless noted):
@@ -47,8 +48,10 @@ import {
   TABLE_ENTITY,
   countChildren,
   entityOf,
+  eventKeyOf,
   groupRowsIntoEvents,
   opKeyOf,
+  parseEventKey,
   pickPrimaryRow,
   type AuditChildCount,
   type AuditEntity,
@@ -296,7 +299,7 @@ function qHitSql(q: string | null): Prisma.Sql {
 }
 
 /**
- * The events CTE: one row per txId of the owner (primary row's id, time, actor, source, entity,
+ * The events CTE: one row per (txId, occurredAt) of the owner (primary row's id, time, actor, source, entity,
  * op, row count and whether any row matches q). Date bounds apply to rows: every row of a
  * transaction has the same occurredAt (now() is the transaction start).
  */
@@ -313,20 +316,21 @@ function eventsCte(owner: number, query: AuditListQuery): Prisma.Sql {
       WHERE ${Prisma.join(rowConditions, ' AND ')}
     ),
     p AS (
-      SELECT DISTINCT ON (r."txId") r.id, r."txId", r."occurredAt", r.source, r."actorUserId", r.entity, r.op
-      FROM r ORDER BY r."txId", r.rank, r.id
+      SELECT DISTINCT ON (r."txId", r."occurredAt") r.id, r."txId", r."occurredAt", r.source, r."actorUserId", r.entity, r.op
+      FROM r ORDER BY r."txId", r."occurredAt", r.rank, r.id
     ),
     g AS (
-      SELECT r."txId", COUNT(*)::int AS n, bool_or(r.qhit) AS qhit FROM r GROUP BY r."txId"
+      SELECT r."txId", r."occurredAt", COUNT(*)::int AS n, bool_or(r.qhit) AS qhit FROM r GROUP BY r."txId", r."occurredAt"
     ),
     ev AS (
-      SELECT p.*, g.n, g.qhit FROM p JOIN g ON g."txId" = p."txId"
+      SELECT p.*, g.n, g.qhit FROM p JOIN g ON g."txId" = p."txId" AND g."occurredAt" = p."occurredAt"
     )`;
 }
 
 interface RawEvent {
   id: bigint;
   txId: bigint;
+  occurredAt: Date;
   n: number;
 }
 
@@ -336,7 +340,7 @@ async function loadEventPage(owner: number, query: AuditListQuery, limit: number
   const direction = Prisma.raw(query.order === 'asc' ? 'ASC' : 'DESC');
   const [page, counted] = await Promise.all([
     prisma.$queryRaw<RawEvent[]>`${cte}
-      SELECT ev.id, ev."txId", ev.n FROM ev ${where}
+      SELECT ev.id, ev."txId", ev."occurredAt", ev.n FROM ev ${where}
       ORDER BY ev."occurredAt" ${direction}, ev.id ${direction}
       LIMIT ${limit} OFFSET ${offset}`,
     prisma.$queryRaw<{ n: number }[]>`${cte} SELECT COUNT(*)::int AS n FROM ev ${where}`,
@@ -350,18 +354,20 @@ async function hydrateEvents(owner: number, page: RawEvent[]): Promise<AuditEven
   if (!page.length) return [];
   const ids = page.map((e) => e.id.toString());
   const txIds = page.map((e) => e.txId.toString());
+  const ats = page.map((e) => new Date(e.occurredAt).toISOString());
   const [primaries, children] = await Promise.all([
     prisma.$queryRaw<RawRow[]>`SELECT ${ROW_COLUMNS} FROM "AuditLog" a WHERE a.id = ANY(${ids}::bigint[]) AND a."dataOwnerId" = ${owner}`,
-    prisma.$queryRaw<{ txId: bigint; tableName: string; operation: string; sideEffect: boolean; count: number }[]>`
-      SELECT a."txId", a."tableName", a.operation, ${sideEffectSql} AS "sideEffect", COUNT(*)::int AS count
+    prisma.$queryRaw<{ txId: bigint; occurredAt: Date; tableName: string; operation: string; sideEffect: boolean; count: number }[]>`
+      SELECT a."txId", a."occurredAt", a."tableName", a.operation, ${sideEffectSql} AS "sideEffect", COUNT(*)::int AS count
       FROM "AuditLog" a
-      WHERE a."txId" = ANY(${txIds}::bigint[]) AND a."dataOwnerId" = ${owner} AND a.id <> ALL(${ids}::bigint[])
-      GROUP BY 1, 2, 3, 4`,
+      WHERE (a."txId", a."occurredAt") IN (SELECT * FROM unnest(${txIds}::bigint[], ${ats}::timestamptz[]))
+        AND a."dataOwnerId" = ${owner} AND a.id <> ALL(${ids}::bigint[])
+      GROUP BY 1, 2, 3, 4, 5`,
   ]);
   const rowById = new Map(primaries.map((r) => [String(r.id), toAuditRow(r)]));
   const childrenByTx = new Map<string, AuditChildCount[]>();
   for (const c of children) {
-    const key = String(c.txId);
+    const key = eventKeyOf({ txId: String(c.txId), occurredAt: new Date(c.occurredAt).toISOString() });
     const list = childrenByTx.get(key) ?? [];
     list.push({ tableName: c.tableName, operation: c.operation, count: c.count, sideEffect: c.sideEffect });
     childrenByTx.set(key, list);
@@ -371,10 +377,11 @@ async function hydrateEvents(owner: number, page: RawEvent[]): Promise<AuditEven
   return page.flatMap((e) => {
     const primary = rowById.get(e.id.toString());
     if (!primary) return [];
-    const list = (childrenByTx.get(primary.txId) ?? []).sort(
+    const list = (childrenByTx.get(eventKeyOf(primary)) ?? []).sort(
       (a, b) => Number(a.sideEffect) - Number(b.sideEffect) || b.count - a.count || a.tableName.localeCompare(b.tableName)
     );
     return [{
+      key: eventKeyOf(primary),
       txId: primary.txId,
       occurredAt: primary.occurredAt,
       rowCount: e.n,
@@ -438,17 +445,23 @@ export interface AuditEventDetail {
   truncated: boolean;
 }
 
-/** One event (all rows of a txId) for the detail sheet, or null when this owner has none. */
-export async function getAuditEvent(owner: number, txId: string): Promise<AuditEventDetail | null> {
+/**
+ * One event (all rows of one transaction: same txId AND occurredAt, see eventKeyOf) for the detail
+ * sheet, or null when this owner has none. `key` is the event's eventKeyOf() string.
+ */
+export async function getAuditEvent(owner: number, key: string): Promise<AuditEventDetail | null> {
+  const parsed = parseEventKey(key);
+  if (!parsed) return null;
+  const match = Prisma.sql`a."txId" = ${parsed.txId}::bigint AND a."occurredAt" = ${parsed.at.toISOString()}::timestamptz AND a."dataOwnerId" = ${owner}`;
   const [rawRows, totals] = await Promise.all([
     prisma.$queryRaw<RawRow[]>`
       SELECT ${ROW_COLUMNS} FROM "AuditLog" a
-      WHERE a."txId" = ${txId}::bigint AND a."dataOwnerId" = ${owner}
+      WHERE ${match}
       ORDER BY ${rankSql}, a.id
       LIMIT ${AUDIT_EVENT_MAX_ROWS}`,
     prisma.$queryRaw<{ tableName: string; operation: string; sideEffect: boolean; count: number }[]>`
       SELECT a."tableName", a.operation, ${sideEffectSql} AS "sideEffect", COUNT(*)::int AS count
-      FROM "AuditLog" a WHERE a."txId" = ${txId}::bigint AND a."dataOwnerId" = ${owner}
+      FROM "AuditLog" a WHERE ${match}
       GROUP BY 1, 2, 3`,
   ]);
   if (!rawRows.length) return null;
@@ -466,7 +479,7 @@ export async function getAuditEvent(owner: number, txId: string): Promise<AuditE
   const refs = await resolveRefs(owner, rows);
   const ordered = [primary, ...rows.filter((r) => r.id !== primary.id).sort((a, b) => a.id - b.id)];
   return {
-    event: { txId: primary.txId, occurredAt: primary.occurredAt, rowCount, primary, entity: entityOf(primary), op: opKeyOf(primary.operation), children, refs },
+    event: { key: eventKeyOf(primary), txId: primary.txId, occurredAt: primary.occurredAt, rowCount, primary, entity: entityOf(primary), op: opKeyOf(primary.operation), children, refs },
     rows: ordered,
     truncated: rowCount > rows.length,
   };
@@ -676,28 +689,32 @@ export async function getRecordHistory(
 
   const isOwn = (r: AuditRow) => r.tableName === table && r.recordId === recordId;
 
-  // Events: changes grouped by txId; the baseline snapshot rows collapsed, one event per txId.
+  // Events: changes grouped by eventKeyOf() (txId + occurredAt); the baseline snapshot rows
+  // collapsed, one event per snapshot transaction.
   const changeRows = all.filter((r) => r.operation !== 'SNAPSHOT');
-  const snapshotsByTx = new Map<string, AuditRow[]>();
+  const snapshotsByEvent = new Map<string, AuditRow[]>();
   for (const r of all) {
     if (r.operation !== 'SNAPSHOT') continue;
-    const list = snapshotsByTx.get(r.txId);
+    const key = eventKeyOf(r);
+    const list = snapshotsByEvent.get(key);
     if (list) list.push(r);
-    else snapshotsByTx.set(r.txId, [r]);
+    else snapshotsByEvent.set(key, [r]);
   }
-  const rowsByTx = new Map<string, AuditRow[]>();
+  const rowsByEvent = new Map<string, AuditRow[]>();
   for (const r of changeRows) {
-    const list = rowsByTx.get(r.txId);
+    const key = eventKeyOf(r);
+    const list = rowsByEvent.get(key);
     if (list) list.push(r);
-    else rowsByTx.set(r.txId, [r]);
+    else rowsByEvent.set(key, [r]);
   }
   const events: AuditEvent[] = groupRowsIntoEvents(changeRows);
-  for (const [txId, list] of snapshotsByTx) {
+  for (const [key, list] of snapshotsByEvent) {
     list.sort((a, b) => a.id - b.id);
     const ownSnapshot = list.find(isOwn) ?? null;
     const primary = ownSnapshot ?? list[0];
     events.push({
-      txId,
+      key,
+      txId: primary.txId,
       occurredAt: primary.occurredAt,
       rowCount: list.length,
       primary,
@@ -708,28 +725,28 @@ export async function getRecordHistory(
       ...(ownSnapshot ? { recordSnapshot: true } : {}),
     });
     // Only the record's own snapshot row travels with the page (names for its headline).
-    rowsByTx.set(txId, [ownSnapshot ?? primary]);
+    rowsByEvent.set(key, [ownSnapshot ?? primary]);
   }
   events.sort(byNewest);
-  const ownTx = new Set(own.map((r) => r.txId));
-  const recordEvents = events.filter((e) => ownTx.has(e.txId));
+  const ownEvents = new Set(own.map(eventKeyOf));
+  const recordEvents = events.filter((e) => ownEvents.has(e.key));
   const scoped = query.scope === 'record' ? recordEvents : events;
 
   const { page, pageSize } = query;
   const pageEvents = scoped.slice((page - 1) * pageSize, page * pageSize);
-  const pageRows = pageEvents.flatMap((e) => rowsByTx.get(e.txId) ?? [e.primary]);
+  const pageRows = pageEvents.flatMap((e) => rowsByEvent.get(e.key) ?? [e.primary]);
   const refs = await resolveRefs(owner, pageRows);
   const last = own[own.length - 1] ?? null;
-  const pageTx = new Set(pageEvents.map((e) => e.txId));
+  const pageKeys = new Set(pageEvents.map((e) => e.key));
   return {
     table,
     recordId,
     scope: query.scope,
-    events: pageEvents.map((event) => ({ ...event, refs: pickRefs(refs, rowsByTx.get(event.txId) ?? [event.primary]) })),
+    events: pageEvents.map((event) => ({ ...event, refs: pickRefs(refs, rowsByEvent.get(event.key) ?? [event.primary]) })),
     meta: buildMeta({ page, pageSize, totalCount: scoped.length, sort: 'time', order: 'desc' }),
     summary: { historyStart, counts: { related: events.length, record: recordEvents.length } },
     rows: own,
-    childRows: changeRows.filter((r) => !isOwn(r) && pageTx.has(r.txId)).sort((a, b) => a.id - b.id),
+    childRows: changeRows.filter((r) => !isOwn(r) && pageKeys.has(eventKeyOf(r))).sort((a, b) => a.id - b.id),
     lastKnown: last ? (last.operation === 'DELETE' ? last.oldData : last.newData ?? last.oldData) : null,
     deleted: last?.operation === 'DELETE',
     truncated,

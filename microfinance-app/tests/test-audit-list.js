@@ -143,6 +143,19 @@ test('pickPrimaryRow: action table first, then delete/insert, update, event; sid
   assert.equal(fmt.entityOf({ action: 'export.loans', tableName: '_event' }), 'export');
 });
 
+test('eventKeyOf / parseEventKey, and grouping by txId + occurredAt (a txId repeated after a restore)', () => {
+  assert.equal(fmt.eventKeyOf({ txId: '42', occurredAt: '2026-12-12T08:33:00.123Z' }), `42:${Date.parse('2026-12-12T08:33:00.123Z')}`);
+  assert.deepEqual(fmt.parseEventKey(`42:${Date.parse('2026-12-12T08:33:00.123Z')}`), { txId: '42', at: new Date('2026-12-12T08:33:00.123Z') });
+  for (const bad of [null, '', '42', 'abc:1', '1:abc', '1;drop:1', '-1:5', '1:2:3']) assert.equal(fmt.parseEventKey(bad), null, String(bad));
+  const events = fmt.groupRowsIntoEvents([
+    row({ txId: '9', occurredAt: '2026-01-01T10:00:00.000Z', action: 'loan.update', tableName: 'Loan', recordId: 1, operation: 'UPDATE' }),
+    row({ txId: '9', occurredAt: '2026-12-12T10:00:00.000Z', action: 'member.update', tableName: 'GlobalMember', recordId: 2, operation: 'UPDATE' }),
+  ]);
+  assert.equal(events.length, 2, 'same txId, different time: two events');
+  assert.deepEqual(events.map((e) => e.primary.action), ['member.update', 'loan.update']);
+  assert.notEqual(events[0].key, events[1].key);
+});
+
 test('groupRowsIntoEvents + countChildren: one event per txId, side effects counted apart', () => {
   const rows = [
     fkNull('Repayment', 812, 'transactionId', { txId: '7', action: 'repayment.delete' }),
@@ -168,12 +181,23 @@ test('headlines: describeEvent / eventSentence', () => {
   const edit = row({ action: 'contribution.update', tableName: 'Contribution', recordId: 44, changedFields: ['amount', 'notes'], oldData: { id: 44, amount: 1000, chitFundId: 3, memberId: 12, month: 2 }, newData: { id: 44, amount: 1500, chitFundId: 3, memberId: 12, month: 2, notes: 'x' } });
   assert.equal(fmt.describeEvent(ev(edit)), 'edited Contribution #44 (from Sita, month 2) in Chit fund #3 (Gold 1L): amount, notes — ₹1,000 → ₹1,500');
   assert.equal(fmt.eventSentence(ev(edit)), 'Owner Olivia (admin) edited Contribution #44 (from Sita, month 2) in Chit fund #3 (Gold 1L): amount, notes — ₹1,000 → ₹1,500');
+  // An edit that did not touch the amount does not repeat it; creates and deletes keep it.
+  const purpose = row({ action: 'loan.update', tableName: 'Loan', recordId: 57, changedFields: ['purpose'], oldData: { id: 57, amount: 43000, purpose: 'a' }, newData: { id: 57, amount: 43000, purpose: 'b' } });
+  assert.equal(fmt.describeEvent(ev(purpose)), 'edited Loan #57 (Ravi K): purpose');
+  const fundEdit = row({ action: 'chitfund.update', tableName: 'ChitFund', recordId: 3, changedFields: ['totalAmount'], oldData: { id: 3, totalAmount: 100000 }, newData: { id: 3, totalAmount: 120000 } });
+  assert.match(fmt.describeEvent(ev(fundEdit)), / — ₹1,00,000 → ₹1,20,000$/);
+  const loanCreate = row({ action: 'loan.create', tableName: 'Loan', recordId: 58, operation: 'INSERT', newData: { id: 58, amount: 43000 } });
+  assert.match(fmt.describeEvent(ev(loanCreate)), / — ₹43,000$/);
   const create = row({ action: 'member.create', tableName: 'GlobalMember', recordId: 9, operation: 'INSERT', newData: { id: 9, name: 'Ravi K' } });
   assert.equal(fmt.describeEvent(ev(create)), 'created Member #9 (Ravi K)');
   const add = row({ action: 'chitfund.member.add', tableName: 'Member', recordId: 12, operation: 'INSERT', newData: { id: 12, chitFundId: 3, globalMemberId: 4 } });
   assert.equal(fmt.describeEvent(ev(add)), 'added Chit fund member #12 (Sita) to Chit fund #3 (Gold 1L)');
   const login = row({ action: 'auth.login.failed', tableName: '_event', recordId: null, operation: 'EVENT', newData: { email: 'x@y.z', reason: 'bad-password' } });
   assert.equal(fmt.describeEvent(ev(login)), 'failed sign-in as x@y.z (bad password)');
+  const unknownLogin = row({ action: 'auth.login.failed', tableName: '_event', recordId: null, operation: 'EVENT', newData: { reason: 'unknown-user' } });
+  assert.equal(fmt.describeEvent(ev(unknownLogin)), 'failed sign-in (unknown user)');
+  const recalc = row({ action: 'transactions.recalculate-balances', tableName: '_event', recordId: null, operation: 'EVENT', newData: { count: 1234 } });
+  assert.equal(fmt.describeEvent(ev(recalc)), 'recalculated running balances (1,234 transactions)');
   const exp = row({ action: 'export.audit', tableName: '_event', recordId: null, operation: 'EVENT', newData: { count: 12 } });
   assert.equal(fmt.describeEvent(ev(exp)), 'exported the audit log (12 rows)');
   const snap = row({ action: 'audit.baseline', source: 'system', actorUserId: null, actorName: null, operation: 'SNAPSHOT' });
@@ -358,7 +382,8 @@ if (integration) {
     // Independent expectation: every row of owner A grouped in JS.
     const allA = (await prisma.$queryRaw`SELECT * FROM "AuditLog" WHERE "dataOwnerId" = ${ownerA.id} ORDER BY id`).map(list.toAuditRow);
     const expected = fmt.groupRowsIntoEvents(allA);
-    const bTx = new Set((await prisma.auditLog.findMany({ where: { dataOwnerId: ownerB.id }, select: { txId: true } })).map((r) => String(r.txId)));
+    const bTx = new Set((await prisma.auditLog.findMany({ where: { dataOwnerId: ownerB.id }, select: { txId: true, occurredAt: true } }))
+      .map((r) => fmt.eventKeyOf({ txId: String(r.txId), occurredAt: r.occurredAt.toISOString() })));
     assert.ok(bTx.size >= 2);
 
     await t.test('list: one row per txId, pages count events, primary row agrees with pickPrimaryRow', async () => {
@@ -374,10 +399,10 @@ if (integration) {
       }
       assert.equal(total, expected.length, 'totalCount counts events');
       assert.ok(total < allA.length, 'fewer events than rows');
-      assert.deepEqual(seen.map((e) => e.txId), expected.map((e) => e.txId), 'same events, newest first');
+      assert.deepEqual(seen.map((e) => e.key), expected.map((e) => e.key), 'same events, newest first');
       assert.deepEqual(seen.map((e) => e.primary.id), expected.map((e) => e.primary.id), 'SQL primary row = JS primary row');
       assert.deepEqual(seen.map((e) => e.rowCount), expected.map((e) => e.rowCount));
-      for (const e of seen) assert.ok(!bTx.has(e.txId), 'no event of owner B');
+      for (const e of seen) assert.ok(!bTx.has(e.key), 'no event of owner B');
     });
 
     await t.test('kind: record changes by default (baseline included), sign-ins, exports, everything', async () => {
@@ -415,7 +440,8 @@ if (integration) {
       assert.equal(e.entity, 'repayment');
       assert.equal(e.op, 'delete');
 
-      const detail = await json(await get(`/api/audit?action=event&txId=${e.txId}`, tokenA));
+      assert.equal(e.key, `${e.txId}:${Date.parse(e.occurredAt)}`, 'event key = txId:epochMs');
+      const detail = await json(await get(`/api/audit?action=event&key=${e.key}`, tokenA));
       assert.equal(detail.status, 200);
       assert.equal(detail.body.rows.length, 4);
       assert.equal(detail.body.rows[0].id, e.primary.id, 'primary first');
@@ -437,6 +463,7 @@ if (integration) {
       const { body } = await json(await get(`/api/audit?q=${sharedRequest}`, tokenA));
       assert.equal(body.events.length, 2);
       assert.notEqual(body.events[0].txId, body.events[1].txId);
+      assert.notEqual(body.events[0].key, body.events[1].key);
     });
 
     await t.test('filters: entity, operation, actor (person / system / database), source, q, dates', async () => {
@@ -466,7 +493,7 @@ if (integration) {
       assert.equal((await count(`kind=everything&from=${today}&to=${today}`)).meta.totalCount, expected.length);
       assert.equal((await count(`kind=everything&from=${tomorrow}`)).meta.totalCount, 0);
       const asc = await count('kind=everything&order=asc');
-      assert.deepEqual(asc.events.map((e) => e.txId), [...expected].reverse().map((e) => e.txId), 'oldest first');
+      assert.deepEqual(asc.events.map((e) => e.key), [...expected].reverse().map((e) => e.key), 'oldest first');
       const combined = await count(`entity=member&operation=edit&actor=${ownerA.id}`);
       assert.equal(combined.meta.totalCount, 3, 'three member.update events by owner A');
     });
@@ -475,13 +502,13 @@ if (integration) {
       const a = await json(await get('/api/audit?pageSize=100', tokenA));
       const p = await json(await get('/api/audit?pageSize=100', tokenPat));
       assert.equal(p.status, 200);
-      assert.deepEqual(p.body.events.map((e) => e.txId), a.body.events.map((e) => e.txId));
+      assert.deepEqual(p.body.events.map((e) => e.key), a.body.events.map((e) => e.key));
       const b = await json(await get('/api/audit?kind=everything&pageSize=100', tokenB));
       assert.ok(b.body.events.length >= 2);
-      for (const e of b.body.events) assert.ok(bTx.has(e.txId), 'B sees only B');
+      for (const e of b.body.events) assert.ok(bTx.has(e.key), 'B sees only B');
       // A cannot open B's event or record.
       const bEvent = [...bTx][0];
-      assert.equal((await get(`/api/audit?action=event&txId=${bEvent}`, tokenA)).status, 404);
+      assert.equal((await get(`/api/audit?action=event&key=${bEvent}`, tokenA)).status, 404);
       const bRecord = await json(await get(`/api/audit?action=record&table=GlobalMember&recordId=${personB.id}`, tokenA));
       assert.equal(bRecord.status, 200);
       assert.equal(bRecord.body.rows.length, 0);
@@ -558,11 +585,11 @@ if (integration) {
         assert.equal(body.meta.hasNext, page < 4);
         if (!body.meta.hasNext) break;
       }
-      assert.deepEqual(paged.map((e) => e.txId), fundAll.events.map((e) => e.txId));
+      assert.deepEqual(paged.map((e) => e.key), fundAll.events.map((e) => e.key));
       assert.deepEqual((await rec(`table=ChitFund&recordId=${fund.id}&pageSize=4&page=9`)).events, [], 'past the end: empty page');
       const firstPage = await rec(`table=ChitFund&recordId=${fund.id}&pageSize=4`);
-      const pageTx = new Set(firstPage.events.map((e) => e.txId));
-      assert.ok(firstPage.childRows.every((r) => pageTx.has(r.txId)), "childRows only for the page's events");
+      const pageKeys = new Set(firstPage.events.map((e) => e.key));
+      assert.ok(firstPage.childRows.every((r) => pageKeys.has(fmt.eventKeyOf(r))), "childRows only for the page's events");
 
       // ---- a deleted contribution: still readable, its baseline and its delete.
       const gone = await rec(`table=Contribution&recordId=${contributions[1].id}&pageSize=100`);
@@ -634,15 +661,52 @@ if (integration) {
       assert.ok(about.some((r) => r.Item === 'Filter: kind' && r.Value === 'signins'));
     });
 
+    await t.test('events are keyed by txId + occurredAt: a txId repeated after a restore stays two events', async () => {
+      // Rows inserted directly (AuditLog allows INSERT), for a separate org so A's counts stay put.
+      const ownerC = await prisma.user.create({ data: { name: `Owner C ${tag}`, email: `owner-c-${tag}@test.invalid`, password: 'x', role: 'admin' } });
+      const tokenC = sign({ id: ownerC.id, actorId: ownerC.id, partnerId: null, email: ownerC.email, role: 'admin' });
+      const txId = 987654321n + BigInt(ownerC.id);
+      const t1 = new Date('2026-01-01T10:00:00.250Z');
+      const t2 = new Date('2026-06-01T10:00:00.750Z');
+      const fake = 900000 + ownerC.id;
+      const add = (at, action, table, op, data) => prisma.$executeRaw`INSERT INTO "AuditLog"
+          ("occurredAt","txId","source","action","actorUserId","actorName","dataOwnerId","tableName","recordId","operation","newData","changedFields")
+        VALUES (${at}, ${txId}, 'app', ${action}, ${ownerC.id}, ${ownerC.name}, ${ownerC.id}, ${table}, ${data.id}, ${op}, ${JSON.stringify(data)}::jsonb, '{}')`;
+      await add(t1, 'member.create', 'GlobalMember', 'INSERT', { id: fake, name: `Old person ${tag}`, createdById: ownerC.id });
+      await add(t1, 'member.create', 'Transaction', 'INSERT', { id: fake, amount: 5, createdById: ownerC.id });
+      await add(t2, 'member.update', 'GlobalMember', 'INSERT', { id: fake, name: `New person ${tag}`, createdById: ownerC.id });
+      const k1 = `${txId}:${t1.getTime()}`;
+      const k2 = `${txId}:${t2.getTime()}`;
+
+      const listC = (await json(await get('/api/audit?kind=everything&pageSize=100', tokenC))).body;
+      const shared = listC.events.filter((e) => e.txId === String(txId));
+      assert.deepEqual(shared.map((e) => e.key), [k2, k1], 'two events, newest first');
+      assert.deepEqual(shared.map((e) => [e.rowCount, e.children.length]), [[1, 0], [2, 1]], 'rows and children counted per event');
+      assert.equal(shared[1].primary.tableName, 'GlobalMember');
+
+      const e1 = await json(await get(`/api/audit?action=event&key=${k1}`, tokenC));
+      assert.equal(e1.status, 200);
+      assert.deepEqual(e1.body.rows.map((r) => r.tableName), ['GlobalMember', 'Transaction']);
+      assert.equal(e1.body.event.key, k1);
+      const e2 = await json(await get(`/api/audit?action=event&key=${k2}`, tokenC));
+      assert.deepEqual([e2.body.rows.length, e2.body.rows[0].action, e2.body.event.rowCount], [1, 'member.update', 1]);
+      assert.equal((await get(`/api/audit?action=event&key=${txId}:${t1.getTime() + 1}`, tokenC)).status, 404, 'right txId, wrong time');
+      assert.equal((await get(`/api/audit?action=event&key=${k1}`, tokenA)).status, 404, 'other org');
+
+      const hist = (await json(await get(`/api/audit?action=record&table=GlobalMember&recordId=${fake}&pageSize=100`, tokenC))).body;
+      assert.deepEqual(hist.events.map((e) => e.key), [k2, k1], 'record history keeps them apart');
+      assert.deepEqual(hist.summary.counts, { related: 2, record: 2 });
+    });
+
     await t.test('bad parameters → 400, no token → 401', async () => {
       for (const qs of ['action=nope', 'entity=foo', 'operation=x', 'source=web', 'actor=abc', 'from=2026-13-01', 'to=2026-02-30', 'order=up', 'sort=amount',
-        'action=event', 'action=event&txId=abc', 'action=event&txId=1;drop', 'action=record&table=Foo&recordId=1', 'action=record&table=Loan&recordId=0',
+        'action=event', 'action=event&key=abc', 'action=event&key=1;drop', 'action=event&key=123', 'action=event&txId=123', 'action=event&key=1:abc', 'action=record&table=Foo&recordId=1', 'action=record&table=Loan&recordId=0',
         'action=record&table=Loan&recordId=abc', 'action=record&table=Loan&recordId=1&scope=foo', 'kind=foo', 'action=export&kind=nope', 'action=export&entity=foo']) {
         const res = await get(`/api/audit?${qs}`, tokenA);
         assert.equal(res.status, 400, qs);
         assert.ok((await res.json()).error, qs);
       }
-      assert.equal((await get('/api/audit?action=event&txId=999999999999', tokenA)).status, 404);
+      assert.equal((await get('/api/audit?action=event&key=999999999999:1765530000000', tokenA)).status, 404);
       assert.equal((await get('/api/audit')).status, 401);
     });
 

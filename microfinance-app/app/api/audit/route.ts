@@ -11,7 +11,9 @@
  *   | everything, 'all' accepted for everything).
  *   → { events: AuditEvent[], meta: ListMeta, summary: { historyStart: ISO | null } }
  *
- * ?action=event&txId=123: one event with every row (≤500).
+ * ?action=event&key=<txId>:<epochMs>: one event with every row (≤500). The key is the event's
+ *   `key` from the list (lib/auditFormat.ts eventKeyOf): txId plus the transaction time, since a
+ *   txId alone can repeat after a restore into another cluster.
  *   → { event: AuditEvent, rows: AuditRow[] (primary first), truncated: boolean }   404 if none
  *
  * ?action=record&table=Loan&recordId=57[&page=1&pageSize=10&scope=related|record]: history of one
@@ -57,6 +59,7 @@ import {
   childrenSummary,
   describeEvent,
   diffRow,
+  parseEventKey,
   tableLabel,
   type AuditEvent,
 } from '../../../lib/auditFormat';
@@ -79,9 +82,9 @@ export async function GET(request: NextRequest) {
   try {
     switch (action) {
       case 'event': {
-        const txId = searchParams.get('txId') ?? searchParams.get('id') ?? '';
-        if (!/^\d{1,18}$/.test(txId)) return badRequest('Invalid txId');
-        const detail = await getAuditEvent(owner, txId);
+        const key = searchParams.get('key') ?? '';
+        if (!parseEventKey(key)) return badRequest('Invalid event key');
+        const detail = await getAuditEvent(owner, key);
         if (!detail) return NextResponse.json({ error: 'Event not found' }, { status: 404 });
         return NextResponse.json(detail);
       }
@@ -131,7 +134,7 @@ function exportRow(event: AuditEvent) {
     IP: row.ip ?? '',
     'User agent': row.userAgent ?? '',
     'Request ID': row.requestId ?? '',
-    'Tx ID': event.txId,
+    'Event ID': event.key,
   };
 }
 

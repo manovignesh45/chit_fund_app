@@ -2,12 +2,12 @@
  * Audit log data family (the /audit page and, later, the History tabs).
  *
  *   const query = useListQuery<AuditEvent>(AUDIT, list, { itemsKey: 'events' });
- *   const { data } = useAuditEvent(txId);                 // one event, every row
+ *   const { data } = useAuditEvent(event.key);            // one event, every row
  *   const { data } = useAuditActors();                    // actor filter options
  *   const { data } = useAuditRecordHistory('Loan', 57, { page: 1, pageSize: 25, scope: 'related' });
  *
  * Keys: ['audit', 'list', null, params]   → `/audit?action=list&…`
- *       ['audit', 'event', txId]          → `/audit?action=event&txId=…`
+ *       ['audit', 'event', key]           → `/audit?action=event&key=<txId>:<epochMs>`
  *       ['audit', 'actors', null]         → `/audit?action=actors`
  *       ['audit', 'record', id, {table, page, pageSize, scope}]
  *                                         → `/audit?action=record&table=…&recordId=…&page=…`
@@ -23,7 +23,7 @@ export const AUDIT = 'audit';
 
 registerEndpoint(AUDIT, (action, id, params) => {
   const search = new URLSearchParams({ action });
-  if (action === 'event' && id !== null && id !== undefined) search.set('txId', String(id));
+  if (action === 'event' && id !== null && id !== undefined) search.set('key', String(id));
   if (action === 'record' && id !== null && id !== undefined) search.set('recordId', String(id));
   for (const [name, value] of Object.entries(params)) search.set(name, value);
   return `/audit?${search.toString()}`;
@@ -60,9 +60,9 @@ export interface AuditListSummary {
   historyStart: string | null;
 }
 
-/** All rows of one event, fetched when its sheet opens (cached for a re-open). */
-export function useAuditEvent(txId: string | null, config?: SWRConfiguration<AuditEventResponse>) {
-  return useSWR<AuditEventResponse>(txId ? queryKeys.action(AUDIT, 'event', txId) : null, config);
+/** All rows of one event (its `key`, eventKeyOf), fetched when its sheet opens (cached for a re-open). */
+export function useAuditEvent(key: string | null, config?: SWRConfiguration<AuditEventResponse>) {
+  return useSWR<AuditEventResponse>(key ? queryKeys.action(AUDIT, 'event', key) : null, config);
 }
 
 export function useAuditActors(config?: SWRConfiguration<{ actors: AuditActor[] }>) {

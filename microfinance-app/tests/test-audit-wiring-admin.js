@@ -293,6 +293,39 @@ test('audit wiring: members, partners, templates, users, auth events, exports', 
       assert.equal(denied.status, 403);
     });
 
+    await t.test('list-users: one commit per created partner login; rows land in the org the logins are for (two orgs)', async () => {
+      // admin2 is a root admin of another org. Opening the user list as admin2 creates the missing
+      // logins of the primary admin's partners; those audit rows belong to the primary admin's org
+      // (actor stays admin2). One login failing must not roll back the others.
+      const admin2Token = sign({ id: admin2.id, actorId: admin2.id, partnerId: null, email: admin2.email, role: 'admin' });
+      const first = await prisma.partner.create({ data: { name: `Aa ${tag}`, createdById: owner.id } });
+      const boom = await prisma.partner.create({ data: { name: `Ab boom ${tag}`, createdById: owner.id } });
+      const last = await prisma.partner.create({ data: { name: `Ac ${tag}`, createdById: owner.id } });
+      const fn = `test_boom_${tag.replace(/[^a-z0-9]/g, '')}`;
+      await prisma.$executeRawUnsafe(`CREATE FUNCTION ${fn}() RETURNS trigger LANGUAGE plpgsql AS $f$
+        BEGIN IF NEW."partnerId" = ${boom.id} THEN RAISE EXCEPTION 'injected failure'; END IF; RETURN NEW; END $f$`);
+      await prisma.$executeRawUnsafe(`CREATE TRIGGER ${fn} BEFORE INSERT ON "User" FOR EACH ROW EXECUTE FUNCTION ${fn}()`);
+      try {
+        const { rows } = await audited(
+          () => userRoute.GET(req('/api/user?action=list-users', { token: admin2Token })),
+          { action: 'user.create', status: 200, actor: admin2.id, owner: owner.id, partner: null, tables: ['User INSERT', 'User INSERT'] });
+        assert.deepEqual(rows.map(r => r.newData.partnerId).sort(), [first.id, last.id].sort(), 'the other logins were created');
+        assert.ok(rows.every(r => r.newData.dataOwnerId === owner.id));
+        assert.notEqual(rows[0].txId, rows[1].txId, 'one transaction per login');
+        assert.equal(await prisma.user.count({ where: { partnerId: boom.id } }), 0, 'the failed login rolled back alone');
+        assert.equal(await prisma.auditLog.count({ where: { dataOwnerId: admin2.id, action: 'user.create', id: { gt: rows[0].id - 1n } } }), 0,
+          'nothing landed in the viewer\'s org');
+      } finally {
+        await prisma.$executeRawUnsafe(`DROP TRIGGER IF EXISTS ${fn} ON "User"`);
+        await prisma.$executeRawUnsafe(`DROP FUNCTION IF EXISTS ${fn}()`);
+      }
+      // The next visit creates the one that failed.
+      const retry = await audited(
+        () => userRoute.GET(req('/api/user?action=list-users', { token: ownerToken })),
+        { action: 'user.create', status: 200, tables: ['User INSERT'], ...asOwner });
+      assert.equal(retry.rows[0].newData.partnerId, boom.id);
+    });
+
     // ---------------- auth events ----------------
     const eventAfter = async (before) => {
       const rows = await rowsAfter(before);
@@ -346,7 +379,7 @@ test('audit wiring: members, partners, templates, users, auth events, exports', 
       assert.equal(row.actorPartnerId, partnerRow.id);
     });
 
-    await t.test('login failures: no actor, org owner when the account exists, reason, identical responses', async () => {
+    await t.test('login failures: no actor, org owner when the account exists, reason, identical responses, nothing typed stored', async () => {
       const snapshot = async (res) => ({
         status: res.status,
         body: await res.text(),
@@ -361,7 +394,7 @@ test('audit wiring: members, partners, templates, users, auth events, exports', 
       assert.equal(row.actorName, null);
       assert.equal(row.actorPartnerId, null);
       assert.equal(row.dataOwnerId, null);
-      assert.deepEqual(row.newData, { email: `nobody-${tag}@test.invalid`, reason: 'unknown-user' });
+      assert.deepEqual(row.newData, { reason: 'unknown-user' }, 'an identifier that matched no account is not stored');
 
       before = await maxAuditId();
       const wrong = await snapshot(await login({ email: admin2.email, password: 'Whatever-1' }));
@@ -370,6 +403,14 @@ test('audit wiring: members, partners, templates, users, auth events, exports', 
       assert.equal(row.actorUserId, null);
       assert.equal(row.dataOwnerId, admin2.id, 'the org of the targeted account sees the attempt');
       assert.deepEqual(row.newData, { email: admin2.email, reason: 'bad-password' });
+
+      // Matched by display name (any case): the account's email from the DB is stored, not the typed name.
+      before = await maxAuditId();
+      const byName = await snapshot(await login({ email: `  ${partnerUser.name.toUpperCase()} `, password: 'Whatever-1' }));
+      row = await eventAfter(before);
+      assert.deepEqual(row.newData, { email: partnerUser.email, reason: 'bad-password' });
+      assert.ok(!JSON.stringify(row.newData).includes(partnerUser.name.toUpperCase()), 'typed name not stored');
+      assert.deepEqual(byName, unknown);
 
       assert.deepEqual(wrong, unknown, 'unknown account and wrong password get byte-identical responses');
       assert.equal(unknown.status, 401);
@@ -381,16 +422,25 @@ test('audit wiring: members, partners, templates, users, auth events, exports', 
       assert.equal(row.actorPartnerId, null);
       assert.deepEqual(wrongPartner, unknown);
 
-      // The identifier is capped at 200 characters.
+      // A long unknown identifier is not stored at all.
       before = await maxAuditId();
       await login({ email: `${'a'.repeat(300)}@test.invalid`, password: 'Whatever-1' });
       row = await eventAfter(before);
-      assert.equal(row.newData.email.length, 200);
+      assert.deepEqual(row.newData, { reason: 'unknown-user' });
 
       // The password typed is never stored, even when it is a real one for another account.
       before = await maxAuditId();
       await login({ email: `nobody-${tag}@test.invalid`, password: passwords.owner });
-      await eventAfter(before);
+      row = await eventAfter(before);
+      assert.ok(!JSON.stringify(row, (_k, v) => (typeof v === 'bigint' ? String(v) : v)).includes(passwords.owner));
+
+      // A password typed into the identifier box (matches no account) is not stored either.
+      before = await maxAuditId();
+      const swapped = await snapshot(await login({ email: passwords.owner, password: 'owner@test.invalid' }));
+      row = await eventAfter(before);
+      assert.deepEqual(row.newData, { reason: 'unknown-user' });
+      assert.ok(!JSON.stringify(row, (_k, v) => (typeof v === 'bigint' ? String(v) : v)).includes(passwords.owner), 'password typed as identifier is not stored');
+      assert.deepEqual(swapped, unknown);
 
       // Partner-login failures.
       before = await maxAuditId();
@@ -399,12 +449,12 @@ test('audit wiring: members, partners, templates, users, auth events, exports', 
       assert.equal(row.action, 'auth.partner-login.failed');
       assert.equal(row.actorUserId, null);
       assert.equal(row.dataOwnerId, null);
-      assert.deepEqual(row.newData, { partnerId: 99999999, reason: 'unknown-user' });
+      assert.deepEqual(row.newData, { reason: 'unknown-user' });
       before = await maxAuditId();
       const pWrong = await snapshot(await userRoute.POST(req('/api/user?action=partner-login', { method: 'POST', body: { partnerId: partnerRow.id, password: 'Whatever-1' } })));
       row = await eventAfter(before);
       assert.equal(row.dataOwnerId, owner.id);
-      assert.deepEqual(row.newData, { partnerId: partnerRow.id, reason: 'bad-password' });
+      assert.deepEqual(row.newData, { email: partnerUser.email, reason: 'bad-password' }, 'the matched login\'s email from the DB');
       assert.deepEqual(pWrong, pUnknown);
       assert.deepEqual(pWrong, unknown, 'same 401 as the email login');
 

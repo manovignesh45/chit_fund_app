@@ -110,7 +110,7 @@ export function RecordHistoryPanel({ table, recordId, noun, related }: RecordHis
         {events.map((event) => {
           const snapshot = event.primary.operation === 'SNAPSHOT';
           return (
-            <li key={event.txId}>
+            <li key={event.key}>
               <button
                 type="button"
                 onClick={() => setOpen(event)}

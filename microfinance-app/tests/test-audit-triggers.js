@@ -42,6 +42,15 @@ test('migration wires exactly the audited tables, with the agreed noise columns'
     assert.deepEqual(t.args, AUDITED[t.table], `${t.table} noise columns`);
   }
   for (const table of NOT_AUDITED) assert.ok(!triggers.some(t => t.table === table), `${table} must not be audited`);
+  // TRUNCATE on every audited table (insert-only LoanRecoveryEvent included) is logged by a statement trigger.
+  const truncates = [...migrationSql.matchAll(/CREATE TRIGGER (\w+) AFTER TRUNCATE ON "(\w+)"\s+FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate\(\)/g)].map(m => m[2]);
+  assert.deepEqual(truncates.sort(), [...Object.keys(AUDITED), ...INSERT_ONLY].sort(), 'TRUNCATE triggers');
+  // Both trigger functions run with the owner's rights and a pinned search_path.
+  for (const fn of ['audit_row_change', 'audit_table_truncate']) {
+    const def = new RegExp(`CREATE OR REPLACE FUNCTION ${fn}\\(\\) RETURNS trigger\\s+LANGUAGE plpgsql\\s+SECURITY DEFINER\\s+SET search_path = public, pg_temp`);
+    assert.match(migrationSql, def, `${fn} is SECURITY DEFINER with search_path pinned`);
+  }
+  assert.match(migrationSql, /REVOKE ALL ON FUNCTION audit_write\([^)]*\) FROM PUBLIC/);
   assert.match(migrationSql, /BEFORE UPDATE OR DELETE ON "AuditLog"\s+FOR EACH ROW/);
   assert.match(migrationSql, /BEFORE TRUNCATE ON "AuditLog"\s+FOR EACH STATEMENT/);
   assert.doesNotMatch(migrationSql, /^\s*(BEGIN|COMMIT)\s*;/m, 'Prisma runs the file in one transaction itself');
@@ -236,6 +245,80 @@ if (integration) test('database: audit triggers, context, redaction, guard and b
       delete ids.PaymentSchedule;
     });
 
+    await t.test('TRUNCATE on an audited table logs one row per table, cascades included (rolled back)', async () => {
+      const ROLLBACK = new Error('rollback on purpose');
+      let seen;
+      await assert.rejects(db.$transaction(async (tx) => {
+        const m = (await tx.$queryRawUnsafe(`SELECT coalesce(max(id), 0)::bigint AS m FROM "AuditLog"`))[0].m;
+        await tx.$queryRawUnsafe(contextSql({ request_id: 'trunc-req', source: 'app', action: 'test.truncate', actor_id: '4242', actor_name: 'Audit Actor', owner_id: String(own) }));
+        await tx.$executeRawUnsafe(`TRUNCATE "ChitFundFixedAmount", "AuctionBooking"`);
+        const withCtx = await tx.$queryRawUnsafe(`SELECT * FROM "AuditLog" WHERE id > ${m} ORDER BY id`);
+        // Same transaction, context switched off (as a psql data fix would run): source db, dbUser set.
+        await tx.$queryRawUnsafe(`SELECT set_config('audit.source', '', true), set_config('audit.owner_id', '', true), set_config('application_name', 'fix-test-truncate', true)`);
+        const m2 = (await tx.$queryRawUnsafe(`SELECT coalesce(max(id), 0)::bigint AS m FROM "AuditLog"`))[0].m;
+        await tx.$executeRawUnsafe(`TRUNCATE "Loan" CASCADE`);
+        const noCtx = await tx.$queryRawUnsafe(`SELECT * FROM "AuditLog" WHERE id > ${m2} ORDER BY id`);
+        const [{ txid }] = await tx.$queryRawUnsafe(`SELECT txid_current()::bigint AS txid`);
+        seen = { withCtx, noCtx, txid };
+        throw ROLLBACK;
+      }), (e) => e === ROLLBACK);
+
+      assert.deepEqual(seen.withCtx.map(r => r.tableName).sort(), ['AuctionBooking', 'ChitFundFixedAmount']);
+      for (const r of seen.withCtx) {
+        assert.equal(r.operation, 'TRUNCATE'); assert.equal(r.recordId, null); assert.equal(r.oldData, null); assert.equal(r.newData, null);
+        assert.deepEqual(r.changedFields, []); assert.equal(r.source, 'app'); assert.equal(r.action, 'test.truncate');
+        assert.equal(r.requestId, 'trunc-req'); assert.equal(r.actorUserId, 4242); assert.equal(r.dataOwnerId, own); assert.equal(r.dbUser, null);
+        assert.equal(r.txId, seen.txid);
+      }
+      const cascaded = seen.noCtx.map(r => r.tableName);
+      assert.ok(cascaded.includes('Loan') && cascaded.includes('Repayment') && cascaded.includes('PaymentSchedule') && cascaded.includes('LoanRecoveryEvent'),
+        `CASCADE logs every emptied audited table (got ${cascaded})`);
+      for (const r of seen.noCtx) {
+        assert.equal(r.operation, 'TRUNCATE'); assert.equal(r.source, 'db'); assert.equal(r.dataOwnerId, null);
+        assert.match(r.dbUser, / \/ fix-test-truncate/, 'dbUser names the connection and application_name');
+      }
+      // Rolled back: the rows and the fixtures are still there.
+      assert.equal((await one(`SELECT count(*)::int AS n FROM "Loan" WHERE id = ${ids.Loan}`)).n, 1);
+      assert.equal((await one(`SELECT count(*)::int AS n FROM "AuditLog" WHERE operation = 'TRUNCATE' AND "requestId" = 'trunc-req'`)).n, 0);
+    });
+
+    await t.test('SECURITY DEFINER: a role with no rights on "AuditLog" still gets its writes logged (rolled back)', async () => {
+      const role = `audit_writer_${tag.replace(/[^a-z0-9]/g, '')}`;
+      await x(`CREATE ROLE ${role} NOLOGIN`);
+      try {
+        await x(`GRANT USAGE ON SCHEMA public TO ${role}`);
+        await x(`GRANT SELECT, INSERT, UPDATE ON "Partner" TO ${role}`);
+        await x(`GRANT USAGE ON SEQUENCE "Partner_id_seq" TO ${role}`);
+        const ROLLBACK = new Error('rollback on purpose');
+        let seen;
+        await assert.rejects(db.$transaction(async (tx) => {
+          await tx.$executeRawUnsafe(`SET LOCAL ROLE ${role}`);
+          const [{ id }] = await tx.$queryRawUnsafe(`INSERT INTO "Partner" (name, "createdById", "updatedAt") VALUES ('Definer partner ${tag}', ${own}, now()) RETURNING id`);
+          await tx.$executeRawUnsafe(`UPDATE "Partner" SET name = 'Definer partner 2 ${tag}' WHERE id = ${id}`);
+          // The role itself cannot write the log or call the shared writer directly.
+          await tx.$executeRawUnsafe('SAVEPOINT s1');
+          const direct = await tx.$executeRawUnsafe(`INSERT INTO "AuditLog" ("txId", source, "tableName", operation) VALUES (1, 'app', 'x', 'INSERT')`).then(() => 'allowed', (e) => String(e.message));
+          await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT s1');
+          const helper = await tx.$executeRawUnsafe(`SELECT audit_write('x', NULL, 'INSERT', NULL, NULL, '{}', NULL)`).then(() => 'allowed', (e) => String(e.message));
+          await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT s1');
+          await tx.$executeRawUnsafe('RESET ROLE');
+          const rows = await tx.$queryRawUnsafe(`SELECT * FROM "AuditLog" WHERE "tableName" = 'Partner' AND "recordId" = ${id} ORDER BY id`);
+          seen = { rows, direct, helper };
+          throw ROLLBACK;
+        }), (e) => e === ROLLBACK);
+        assert.match(seen.direct, /permission denied/, 'no INSERT on "AuditLog" for the role');
+        assert.match(seen.helper, /permission denied/, 'audit_write is not executable by PUBLIC');
+        assert.deepEqual(seen.rows.map(r => r.operation), ['INSERT', 'UPDATE']);
+        for (const r of seen.rows) {
+          assert.equal(r.source, 'db'); assert.equal(r.dataOwnerId, own);
+          assert.match(r.dbUser, /^\S+ \/ /, 'dbUser = session user / application');
+        }
+      } finally {
+        await x(`DROP OWNED BY ${role}`).catch(() => {});
+        await x(`DROP ROLE IF EXISTS ${role}`);
+      }
+    });
+
     await t.test('"AuditLog" is append-only: UPDATE, DELETE and TRUNCATE raise', async () => {
       const last = await mark();
       assert.ok(last > 0n);
@@ -250,7 +333,9 @@ if (integration) test('database: audit triggers, context, redaction, guard and b
       const total = tables.map(tb => `(SELECT count(*) FROM "${tb}")`).join(' + ');
       const script = [
         '\\set ON_ERROR_STOP 1', 'SET client_min_messages = warning;', 'BEGIN;',
-        'DROP FUNCTION IF EXISTS audit_row_change() CASCADE;', 'DROP FUNCTION IF EXISTS audit_log_block_mutation() CASCADE;',
+        'DROP FUNCTION IF EXISTS audit_row_change() CASCADE;', 'DROP FUNCTION IF EXISTS audit_table_truncate() CASCADE;',
+        'DROP FUNCTION IF EXISTS audit_log_block_mutation() CASCADE;',
+        'DROP FUNCTION IF EXISTS audit_write(text, integer, text, jsonb, jsonb, text[], integer);',
         'DROP FUNCTION IF EXISTS audit_to_int(text);', 'DROP TABLE "AuditLog";',
         `\\i ${MIGRATION}`,
         `SELECT 'RESULT', (SELECT count(*) FROM "AuditLog" WHERE operation = 'SNAPSHOT'), ${total},`,

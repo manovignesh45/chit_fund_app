@@ -2,6 +2,8 @@ import { randomBytes } from 'crypto';
 import { hash } from 'bcrypt';
 import type { Prisma } from '@prisma/client';
 import prisma from './prisma';
+import type { AuditContext } from './audit/context';
+import { withAudit } from './audit/withAudit';
 
 /**
  * Login accounts for business partners (role 'partner', dataOwnerId = primary admin).
@@ -101,31 +103,51 @@ export async function ensurePartnerLoginUserInTx(partnerId: number, tx: Db): Pro
   }
 }
 
-/** Creates missing logins for every active partner of the primary admin (never touches existing users). */
-export async function ensurePartnerLoginUsers(db: Db = prisma): Promise<{
+/**
+ * Creates missing logins for every active partner of the primary admin (never touches existing
+ * users). Each login is created in its own audited transaction (withAudit), so one failure is
+ * logged and skipped without undoing the others. The audit rows belong to the org the logins are
+ * created for: `ctx` keeps its actor (whoever opened the user list), but its dataOwnerId is set to
+ * the primary admin's id.
+ */
+export async function ensurePartnerLoginUsers(ctx: AuditContext): Promise<{
   primaryAdminId: number;
   created: string[];
   existing: string[];
+  failed: string[];
 }> {
-  const primaryAdmin = await getPrimaryAdmin(db);
+  const primaryAdmin = await getPrimaryAdmin();
   if (!primaryAdmin) {
     throw new Error('Primary admin account not found');
   }
+  const orgCtx: AuditContext = { ...ctx, dataOwnerId: primaryAdmin.id };
 
-  const partners = await db.partner.findMany({
+  const partners = await prisma.partner.findMany({
     where: { createdById: primaryAdmin.id, isActive: true },
     orderBy: { name: 'asc' },
+    select: { id: true, name: true, linkedUsers: { select: { id: true }, take: 1 } },
   });
 
   const created: string[] = [];
   const existing: string[] = [];
+  const failed: string[] = [];
   for (const partner of partners) {
-    const email = await ensurePartnerLoginUser(partner.id, db);
-    if (email) created.push(partner.name);
-    else existing.push(partner.name);
+    if (partner.linkedUsers.length > 0) {
+      existing.push(partner.name);
+      continue;
+    }
+    try {
+      // ensurePartnerLoginUser re-checks inside the transaction, so a concurrent create is not duplicated.
+      const email = await withAudit(orgCtx, (tx) => ensurePartnerLoginUser(partner.id, tx));
+      if (email) created.push(partner.name);
+      else existing.push(partner.name);
+    } catch (loginError) {
+      console.error(`Error creating partner login for partner ${partner.id}:`, loginError);
+      failed.push(partner.name);
+    }
   }
 
-  return { primaryAdminId: primaryAdmin.id, created, existing };
+  return { primaryAdminId: primaryAdmin.id, created, existing, failed };
 }
 
 /** The login of an active partner of the primary admin (partner-login action). */

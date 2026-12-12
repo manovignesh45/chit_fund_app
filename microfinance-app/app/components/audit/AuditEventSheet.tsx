@@ -5,7 +5,7 @@
  * NotificationDetailSheet). Shows who / when / why, the headline change (field diff for an edit,
  * the full record for a create or delete: deleted records stay readable through their DELETE
  * row), the other rows of the same transaction (cascades and link clean-ups, collapsed) and the
- * technical details. All rows come from GET /api/audit?action=event&txId=… when it opens.
+ * technical details. All rows come from GET /api/audit?action=event&key=… when it opens.
  *
  * Loaded with next/dynamic by app/audit/page.tsx and RecordHistoryPanel, so it stays out of the
  * first paint. A record history's baseline entry (recordSnapshot) also shows the record as it was
@@ -121,11 +121,11 @@ export default function AuditEventSheet({ event, onClose, returnFocusRef }: Prop
   wasOpen.current = open;
 
   const isSnapshot = (event ?? shown)?.primary.operation === 'SNAPSHOT';
-  const detail = useAuditEvent(event && !isSnapshot ? event.txId : null);
+  const detail = useAuditEvent(event && !isSnapshot ? event.key : null);
   const current = event ?? shown;
   if (!current) return null;
 
-  const data = event && detail.data?.event.txId === event.txId ? detail.data : undefined;
+  const data = event && detail.data?.event.key === event.key ? detail.data : undefined;
   const ev = data?.event ?? current;
   const row = ev.primary;
   const refs = { ...current.refs, ...ev.refs };

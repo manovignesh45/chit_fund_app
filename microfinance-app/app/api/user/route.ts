@@ -20,8 +20,14 @@ function invalidCredentials() {
   return NextResponse.json({ error: INVALID_CREDENTIALS }, { status: 401 });
 }
 
-// Sign-in identifier as typed, for the audit log of login attempts (never the password).
-const LOGIN_IDENTIFIER_MAX = 200;
+/**
+ * What a failed sign-in stores in the audit log. Never what was typed: a string that matched no
+ * account may be a password typed into the wrong box. An unknown identifier stores only the
+ * reason; one that matched an account stores that account's email as read from the database.
+ */
+function failedLoginDetails(user: { email: string } | null, reason: string): Record<string, unknown> {
+  return user ? { email: user.email, reason } : { reason };
+}
 
 type LoginAuditUser = { id: number; name: string; dataOwnerId: number | null; partnerId: number | null };
 
@@ -176,10 +182,8 @@ const handlers = {
             : !roleAllowed
               ? 'role-not-allowed'
               : 'inactive-partner';
-        await recordEvent(await loginAuditContext(req, 'auth.login.failed', user, false), 'auth.login.failed', {
-          email: identifier.slice(0, LOGIN_IDENTIFIER_MAX),
-          reason,
-        });
+        await recordEvent(await loginAuditContext(req, 'auth.login.failed', user, false), 'auth.login.failed',
+          failedLoginDetails(user, reason));
         return invalidCredentials();
       }
 
@@ -219,10 +223,8 @@ const handlers = {
       const user = Number.isFinite(partnerId) ? await findPartnerLoginUser(partnerId) : null;
       const passwordMatch = await compare(password, user?.password ?? DUMMY_PASSWORD_HASH);
       if (!user || !passwordMatch) {
-        await recordEvent(await loginAuditContext(req, 'auth.partner-login.failed', user, false), 'auth.partner-login.failed', {
-          partnerId: Number.isFinite(partnerId) ? partnerId : String(body.partnerId).slice(0, LOGIN_IDENTIFIER_MAX),
-          reason: !user ? 'unknown-user' : 'bad-password',
-        });
+        await recordEvent(await loginAuditContext(req, 'auth.partner-login.failed', user, false), 'auth.partner-login.failed',
+          failedLoginDetails(user, !user ? 'unknown-user' : 'bad-password'));
         return invalidCredentials();
       }
 
@@ -373,8 +375,8 @@ const handlers = {
       // Partners that predate automatic login creation get theirs here (random password
       // until the admin sets one). Failure must not hide the list.
       try {
-        const ctx = await auditContext(req, 'user.create');
-        await withAudit(ctx, (tx) => ensurePartnerLoginUsers(tx));
+        // One audited transaction per created login, attributed to the org they belong to.
+        await ensurePartnerLoginUsers(await auditContext(req, 'user.create'));
       } catch (error) {
         console.error('Error creating missing partner logins:', error);
       }

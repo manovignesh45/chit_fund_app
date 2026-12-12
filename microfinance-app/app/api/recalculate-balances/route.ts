@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getCurrentUserId } from '../../../lib/auth';
 import prisma from '../../../lib/prisma';
 import { auditContext } from '../../../lib/audit/context';
-import { withAudit } from '../../../lib/audit/withAudit';
+import { recordEvent } from '../../../lib/audit/withAudit';
 
 /**
  * API endpoint to recalculate all transaction balances for the current user
@@ -42,102 +42,103 @@ export async function POST(request: NextRequest) {
     let totalBalance = 0;
     const partnerBalances = new Map<number, number>();
 
-    // One transaction attributed in the audit log. Only the derived running-balance columns change,
-    // so the audit trigger writes no rows; the context still keeps any write here off source='db'.
-    const ctx = await auditContext(request, 'transactions.recalculate-balances');
-    await withAudit(ctx, async (tx) => {
-      // Process each transaction in chronological order
-      for (let i = 0; i < transactions.length; i++) {
-        const transaction = transactions[i];
-        
-        // Calculate balance changes based on transaction type
-        let totalBalanceChange = 0;
-        const affectedPartners = new Map<number, number>(); // partnerId -> balanceChange
-        
-        switch (transaction.type) {
-          case 'collection':
-          case 'CHIT_CONTRIBUTION':
-          case 'LOAN_REPAYMENT':
-          case 'DOCUMENT_CHARGE':
-            // Money coming in - increases total and receiving partner's balance
-            totalBalanceChange = transaction.amount;
-            if (transaction.to_partner_id) {
-              affectedPartners.set(transaction.to_partner_id, transaction.amount);
-            }
-            break;
-
-          case 'expense':
-          case 'LOAN_DISBURSEMENT':
-          case 'AUCTION_PAYOUT':
-            // Money going out - decreases total and sending partner's balance
-            totalBalanceChange = -transaction.amount;
-            if (transaction.from_partner_id) {
-              affectedPartners.set(transaction.from_partner_id, -transaction.amount);
-            }
-            break;
-
-          case 'transfer':
-          case 'PARTNER_TO_PARTNER':
-            // Internal transfer - no change to total, but affects both partners
-            totalBalanceChange = 0;
-            if (transaction.from_partner_id) {
-              affectedPartners.set(transaction.from_partner_id, -transaction.amount);
-            }
-            if (transaction.to_partner_id) {
-              affectedPartners.set(transaction.to_partner_id, transaction.amount);
-            }
-            break;
-
-          case 'balance_adjustment':
-            // Manual adjustment - affects total and target partner
-            totalBalanceChange = transaction.amount;
-            if (transaction.to_partner_id) {
-              affectedPartners.set(transaction.to_partner_id, transaction.amount);
-            }
-            break;
-
-          case 'RECORD_AMOUNT':
-            // Record amount - can be either credit (to_partner) or debit (from_partner)
-            if (transaction.to_partner_id) {
-              // Money coming in to to_partner (credit)
-              totalBalanceChange = transaction.amount;
-              affectedPartners.set(transaction.to_partner_id, transaction.amount);
-            } else if (transaction.from_partner_id) {
-              // Money going out from from_partner (debit)
-              totalBalanceChange = -transaction.amount;
-              affectedPartners.set(transaction.from_partner_id, -transaction.amount);
-            }
-            break;
-
-          default:
-            console.log(`  ⚠️  Unknown transaction type: ${transaction.type}`);
-            break;
-        }
-
-        // Update total balance
-        totalBalance += totalBalanceChange;
-
-        // Update partner balances
-        for (const [partnerId, balanceChange] of affectedPartners) {
-          const currentBalance = partnerBalances.get(partnerId) || 0;
-          partnerBalances.set(partnerId, currentBalance + balanceChange);
-        }
-
-        // Determine which partner balance to store in the transaction record
-        // Priority: to_partner_id, then from_partner_id
-        const primaryPartnerId = transaction.to_partner_id || transaction.from_partner_id;
-        const transactionPartnerBalance = primaryPartnerId ? (partnerBalances.get(primaryPartnerId) || 0) : 0;
-
-        // Update the transaction record
-        await tx.transaction.update({
-          where: { id: transaction.id },
-          data: {
-            partnerBalance: transactionPartnerBalance,
-            totalBalance: totalBalance
+    // Process each transaction in chronological order. Each update commits on its own (no wrapping
+    // transaction: a full-ledger rewrite must not hold row locks on every Transaction row or roll
+    // back as a whole). Only partnerBalance/totalBalance change, which are noise columns for the
+    // audit trigger, so these writes add no audit rows; one event below records the action.
+    for (let i = 0; i < transactions.length; i++) {
+      const transaction = transactions[i];
+      
+      // Calculate balance changes based on transaction type
+      let totalBalanceChange = 0;
+      const affectedPartners = new Map<number, number>(); // partnerId -> balanceChange
+      
+      switch (transaction.type) {
+        case 'collection':
+        case 'CHIT_CONTRIBUTION':
+        case 'LOAN_REPAYMENT':
+        case 'DOCUMENT_CHARGE':
+          // Money coming in - increases total and receiving partner's balance
+          totalBalanceChange = transaction.amount;
+          if (transaction.to_partner_id) {
+            affectedPartners.set(transaction.to_partner_id, transaction.amount);
           }
-        });
+          break;
+
+        case 'expense':
+        case 'LOAN_DISBURSEMENT':
+        case 'AUCTION_PAYOUT':
+          // Money going out - decreases total and sending partner's balance
+          totalBalanceChange = -transaction.amount;
+          if (transaction.from_partner_id) {
+            affectedPartners.set(transaction.from_partner_id, -transaction.amount);
+          }
+          break;
+
+        case 'transfer':
+        case 'PARTNER_TO_PARTNER':
+          // Internal transfer - no change to total, but affects both partners
+          totalBalanceChange = 0;
+          if (transaction.from_partner_id) {
+            affectedPartners.set(transaction.from_partner_id, -transaction.amount);
+          }
+          if (transaction.to_partner_id) {
+            affectedPartners.set(transaction.to_partner_id, transaction.amount);
+          }
+          break;
+
+        case 'balance_adjustment':
+          // Manual adjustment - affects total and target partner
+          totalBalanceChange = transaction.amount;
+          if (transaction.to_partner_id) {
+            affectedPartners.set(transaction.to_partner_id, transaction.amount);
+          }
+          break;
+
+        case 'RECORD_AMOUNT':
+          // Record amount - can be either credit (to_partner) or debit (from_partner)
+          if (transaction.to_partner_id) {
+            // Money coming in to to_partner (credit)
+            totalBalanceChange = transaction.amount;
+            affectedPartners.set(transaction.to_partner_id, transaction.amount);
+          } else if (transaction.from_partner_id) {
+            // Money going out from from_partner (debit)
+            totalBalanceChange = -transaction.amount;
+            affectedPartners.set(transaction.from_partner_id, -transaction.amount);
+          }
+          break;
+
+        default:
+          console.log(`  ⚠️  Unknown transaction type: ${transaction.type}`);
+          break;
       }
-    }, { timeout: 120_000 });
+
+      // Update total balance
+      totalBalance += totalBalanceChange;
+
+      // Update partner balances
+      for (const [partnerId, balanceChange] of affectedPartners) {
+        const currentBalance = partnerBalances.get(partnerId) || 0;
+        partnerBalances.set(partnerId, currentBalance + balanceChange);
+      }
+
+      // Determine which partner balance to store in the transaction record
+      // Priority: to_partner_id, then from_partner_id
+      const primaryPartnerId = transaction.to_partner_id || transaction.from_partner_id;
+      const transactionPartnerBalance = primaryPartnerId ? (partnerBalances.get(primaryPartnerId) || 0) : 0;
+
+      // Update the transaction record
+      await prisma.transaction.update({
+        where: { id: transaction.id },
+        data: {
+          partnerBalance: transactionPartnerBalance,
+          totalBalance: totalBalance
+        }
+      });
+    }
+
+    await recordEvent(await auditContext(request, 'transactions.recalculate-balances'),
+      'transactions.recalculate-balances', { count: transactions.length });
 
     console.log(`  ✅ Balance recalculation completed`);
     console.log(`  📊 Final total balance: ₹${totalBalance.toLocaleString()}`);

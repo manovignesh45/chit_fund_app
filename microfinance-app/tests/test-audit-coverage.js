@@ -67,6 +67,8 @@ const ALLOWLIST = [
     reason: 'running-balance replay; partnerBalance/totalBalance are noise columns on Transaction' },
   { file: 'lib/balanceCalculator.ts', fn: 'recalculateAllBalances', writes: ['transaction.update'], noise: ['partnerBalance', 'totalBalance'],
     reason: 'running-balance replay; partnerBalance/totalBalance are noise columns on Transaction' },
+  { file: 'app/api/recalculate-balances/route.ts', fn: 'POST', writes: ['transaction.update'], noise: ['partnerBalance', 'totalBalance'],
+    reason: 'full-ledger running-balance replay, one commit per row on purpose (a single transaction would lock every Transaction row and roll back as a whole on a large ledger); noise columns only, and the route records a transactions.recalculate-balances event' },
   { file: 'lib/paymentSchedule.ts', fn: 'updateOverdueAmountFromRepayments', writes: ['loan.update'], noise: ['overdueAmount', 'missedPayments'],
     opaqueData: '`data: result` is built two lines above from computeLoanDuePeriods as { overdueAmount, missedPayments }',
     reason: 'derived overdue columns, recomputed on page loads (update-overdue); noise columns on Loan' },

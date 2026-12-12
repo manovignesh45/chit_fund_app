@@ -278,15 +278,17 @@ test('audit wiring: loans, recovery, transactions, classify, recalculate-balance
       assert.equal(app[0].newData.category, 'CAPITAL_IN');
     });
 
-    // ---- recalculate-balances (admin): only derived columns change, so no audit rows ----
-    await t.test('transactions.recalculate-balances writes no audit rows and keeps balances', async () => {
+    // ---- recalculate-balances (admin): only derived columns change, so no row-change audit rows;
+    // one event records that the replay ran ----
+    await t.test('transactions.recalculate-balances logs one event, no row changes, and keeps balances', async () => {
       const ledgerBefore = await prisma.transaction.findMany({ where: { createdById: owner.id }, orderBy: { id: 'asc' }, select: { id: true, partnerBalance: true, totalBalance: true } });
-      // Corrupt one stored balance; the replay must repair it inside the attributed transaction.
+      // Corrupt one stored balance; the replay must repair it (one commit per row, no wrapping transaction).
       await withAudit(systemContext('test.setup', owner.id), (tx) => tx.transaction.update({ where: { id: ledgerBefore[0].id }, data: { totalBalance: 123456 } }));
       const { res, json, rows } = await call(() => routes.recalculate.POST(req(ADMIN, '/api/recalculate-balances', { method: 'POST' })));
       assert.equal(res.status, 200);
       assert.equal(json.transactionsProcessed, ledgerBefore.length);
-      assert.deepEqual(rows, [], 'a balance replay changes only noise columns');
+      const [event] = expectApp(rows, { action: 'transactions.recalculate-balances', who: ADMIN, tables: ['_event:EVENT'] });
+      assert.deepEqual(event.newData, { count: ledgerBefore.length }, 'a balance replay changes only noise columns; the event carries the count');
       const ledgerAfter = await prisma.transaction.findMany({ where: { createdById: owner.id }, orderBy: { id: 'asc' }, select: { id: true, partnerBalance: true, totalBalance: true } });
       assert.deepEqual(ledgerAfter, ledgerBefore);
     });

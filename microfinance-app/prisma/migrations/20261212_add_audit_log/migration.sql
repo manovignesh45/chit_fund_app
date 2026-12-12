@@ -1,7 +1,9 @@
 -- Audit log (plan: ~/.claude/plans/audit-log-plan.md, Phase 0).
 -- 1. "AuditLog" table + indexes: exactly what Prisma generates for model AuditLog (no drift).
--- 2. audit_row_change() trigger on every audited table; context comes from transaction-local
---    audit.* settings that the app sets; writes without context are logged with source='db'.
+-- 2. audit_row_change() row trigger and audit_table_truncate() statement trigger on every audited
+--    table; context comes from transaction-local audit.* settings that the app sets; writes
+--    without context are logged with source='db'. Both are SECURITY DEFINER, so a role that may
+--    write business tables but has no INSERT on "AuditLog" still gets its changes logged.
 -- 3. Append-only guard on "AuditLog" (UPDATE / DELETE / TRUNCATE raise).
 -- 4. Baseline SNAPSHOT row for every existing audited record.
 
@@ -76,12 +78,59 @@ BEGIN
 END
 $$;
 
+-- Appends one "AuditLog" row: the given change plus the audit.* context of the transaction.
+-- Shared by the two trigger functions below and called only by them (it then runs with their
+-- definer rights). SECURITY INVOKER itself and not executable by PUBLIC, so it grants nothing.
+CREATE OR REPLACE FUNCTION audit_write(
+  p_table text, p_record integer, p_op text, p_old jsonb, p_new jsonb, p_changed text[], p_owner integer
+) RETURNS void
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  src     text := nullif(current_setting('audit.source', true), '');
+  db_user text;
+BEGIN
+  -- Writes without app context (psql, scripts): record who/what connected. session_user, not
+  -- current_user: inside the SECURITY DEFINER trigger current_user is the function owner.
+  IF src IS NULL THEN
+    db_user := session_user::text || ' / '
+            || coalesce(nullif(current_setting('application_name', true), ''), '?')
+            || coalesce(' @ ' || host(inet_client_addr()), '');
+  END IF;
+
+  INSERT INTO "AuditLog" (
+    "txId", "requestId", "source", "action", "reason",
+    "actorUserId", "actorName", "actorPartnerId", "dataOwnerId",
+    "ip", "userAgent", "dbUser",
+    "tableName", "recordId", "operation", "oldData", "newData", "changedFields")
+  VALUES (
+    txid_current(),
+    nullif(current_setting('audit.request_id', true), ''),
+    coalesce(src, 'db'),
+    nullif(current_setting('audit.action', true), ''),
+    nullif(current_setting('audit.reason', true), ''),
+    audit_to_int(current_setting('audit.actor_id', true)),
+    nullif(current_setting('audit.actor_name', true), ''),
+    audit_to_int(current_setting('audit.partner_id', true)),
+    p_owner,
+    nullif(current_setting('audit.ip', true), ''),
+    nullif(current_setting('audit.user_agent', true), ''),
+    db_user,
+    p_table, p_record, p_op, p_old, p_new, coalesce(p_changed, '{}'));
+END
+$$;
+REVOKE ALL ON FUNCTION audit_write(text, integer, text, jsonb, jsonb, text[], integer) FROM PUBLIC;
+
 -- AFTER INSERT/UPDATE/DELETE row trigger. Trigger arguments (TG_ARGV) name the table's derived
 -- "noise" columns: an UPDATE that changes only those (and/or "updatedAt") writes no audit row.
 -- Noise columns are still stored inside oldData/newData when a real field changes alongside.
+-- SECURITY DEFINER (runs as the owner of the tables): the writing role needs no rights on
+-- "AuditLog" or on the parent tables read for the owner fallback.
 CREATE OR REPLACE FUNCTION audit_row_change() RETURNS trigger
 LANGUAGE plpgsql
-SECURITY INVOKER
+SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
@@ -89,9 +138,7 @@ DECLARE
   n       jsonb;
   r       jsonb;
   changed text[] := '{}';
-  src     text := nullif(current_setting('audit.source', true), '');
   v_owner integer := audit_to_int(current_setting('audit.owner_id', true));
-  db_user text;
 BEGIN
   IF TG_OP IN ('UPDATE', 'DELETE') THEN o := to_jsonb(OLD); END IF;
   IF TG_OP IN ('INSERT', 'UPDATE') THEN n := to_jsonb(NEW); END IF;
@@ -130,34 +177,23 @@ BEGIN
     END IF;
   END IF;
 
-  -- Writes without app context (psql, scripts): record who/what connected.
-  IF src IS NULL THEN
-    db_user := current_user::text || ' / '
-            || coalesce(nullif(current_setting('application_name', true), ''), '?')
-            || coalesce(' @ ' || host(inet_client_addr()), '');
-  END IF;
-
-  INSERT INTO "AuditLog" (
-    "txId", "requestId", "source", "action", "reason",
-    "actorUserId", "actorName", "actorPartnerId", "dataOwnerId",
-    "ip", "userAgent", "dbUser",
-    "tableName", "recordId", "operation", "oldData", "newData", "changedFields")
-  VALUES (
-    txid_current(),
-    nullif(current_setting('audit.request_id', true), ''),
-    coalesce(src, 'db'),
-    nullif(current_setting('audit.action', true), ''),
-    nullif(current_setting('audit.reason', true), ''),
-    audit_to_int(current_setting('audit.actor_id', true)),
-    nullif(current_setting('audit.actor_name', true), ''),
-    audit_to_int(current_setting('audit.partner_id', true)),
-    v_owner,
-    nullif(current_setting('audit.ip', true), ''),
-    nullif(current_setting('audit.user_agent', true), ''),
-    db_user,
-    TG_TABLE_NAME, audit_to_int(r ->> 'id'), TG_OP, o, n, changed);
-
+  PERFORM audit_write(TG_TABLE_NAME, audit_to_int(r ->> 'id'), TG_OP, o, n, changed, v_owner);
   RETURN NULL;                                       -- AFTER trigger: return value ignored
+END
+$$;
+
+-- AFTER TRUNCATE statement trigger: one row per truncated table (operation 'TRUNCATE', no record,
+-- no data; dataOwnerId only from the app context, as there is no row to read it from).
+-- TRUNCATE ... CASCADE fires it for every table it empties.
+CREATE OR REPLACE FUNCTION audit_table_truncate() RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  PERFORM audit_write(TG_TABLE_NAME, NULL, 'TRUNCATE', NULL, NULL, '{}',
+                      audit_to_int(current_setting('audit.owner_id', true)));
+  RETURN NULL;
 END
 $$;
 
@@ -194,6 +230,38 @@ CREATE TRIGGER audit_user AFTER INSERT OR UPDATE OR DELETE ON "User"
 CREATE TRIGGER audit_loan_recovery_event AFTER INSERT ON "LoanRecoveryEvent"
   FOR EACH ROW EXECUTE FUNCTION audit_row_change();
 -- Not audited (operational, not money): Notification, Message, MessageReadState, EmailLog.
+
+-- TRUNCATE on any audited table (LoanRecoveryEvent included) is logged once per table.
+CREATE TRIGGER audit_transaction_truncate AFTER TRUNCATE ON "Transaction"
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate();
+CREATE TRIGGER audit_loan_truncate AFTER TRUNCATE ON "Loan"
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate();
+CREATE TRIGGER audit_chit_fund_truncate AFTER TRUNCATE ON "ChitFund"
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate();
+CREATE TRIGGER audit_repayment_truncate AFTER TRUNCATE ON "Repayment"
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate();
+CREATE TRIGGER audit_contribution_truncate AFTER TRUNCATE ON "Contribution"
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate();
+CREATE TRIGGER audit_auction_truncate AFTER TRUNCATE ON "Auction"
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate();
+CREATE TRIGGER audit_member_truncate AFTER TRUNCATE ON "Member"
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate();
+CREATE TRIGGER audit_global_member_truncate AFTER TRUNCATE ON "GlobalMember"
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate();
+CREATE TRIGGER audit_auction_booking_truncate AFTER TRUNCATE ON "AuctionBooking"
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate();
+CREATE TRIGGER audit_chit_fund_fixed_amount_truncate AFTER TRUNCATE ON "ChitFundFixedAmount"
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate();
+CREATE TRIGGER audit_chit_fund_template_truncate AFTER TRUNCATE ON "ChitFundTemplate"
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate();
+CREATE TRIGGER audit_payment_schedule_truncate AFTER TRUNCATE ON "PaymentSchedule"
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate();
+CREATE TRIGGER audit_partner_truncate AFTER TRUNCATE ON "Partner"
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate();
+CREATE TRIGGER audit_user_truncate AFTER TRUNCATE ON "User"
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate();
+CREATE TRIGGER audit_loan_recovery_event_truncate AFTER TRUNCATE ON "LoanRecoveryEvent"
+  FOR EACH STATEMENT EXECUTE FUNCTION audit_table_truncate();
 
 -- Append-only guard on the log itself.
 CREATE OR REPLACE FUNCTION audit_log_block_mutation() RETURNS trigger

@@ -4,7 +4,8 @@
  * export), the /audit page and the History tabs, and unit-tested by tests/test-audit-list.js.
  *
  * Rows come from "AuditLog" (migration 20261212_add_audit_log): one row per changed record, written
- * by the audit_row_change() trigger, grouped into one user-level EVENT by txId. oldData / newData
+ * by the audit_row_change() trigger, grouped into one user-level EVENT by (txId, occurredAt), see
+ * eventKeyOf(). oldData / newData
  * are to_jsonb() of the full row, so timestamps arrive as "2026-11-06T00:00:00" (UTC, no zone).
  */
 import { formatDate, formatMoney } from './format';
@@ -49,8 +50,27 @@ export interface AuditChildCount {
 /** Display names of referenced records, keyed `Table:id` (e.g. 'Loan:57' → borrower name). */
 export type AuditRefs = Record<string, string>;
 
-/** One user-level event: the rows that share a txId. */
+/**
+ * Opaque id of an event: `"<txId>:<occurredAt epoch ms>"`. Every row of one transaction shares
+ * txId and occurredAt (now() is the transaction start), and txid_current() alone can repeat after
+ * a dump/restore into another cluster, so both form the key. GET /api/audit?action=event&key=…
+ */
+export function eventKeyOf(row: Pick<AuditRow, 'txId' | 'occurredAt'>): string {
+  return `${row.txId}:${Date.parse(row.occurredAt)}`;
+}
+
+/** eventKeyOf() back into its parts; null for anything malformed. */
+export function parseEventKey(key: string | null | undefined): { txId: string; at: Date } | null {
+  const m = /^(\d{1,18}):(\d{1,15})$/.exec(key ?? '');
+  if (!m) return null;
+  const at = new Date(Number(m[2]));
+  return Number.isNaN(at.getTime()) ? null : { txId: m[1], at };
+}
+
+/** One user-level event: the rows that share a txId and occurredAt (one database transaction). */
 export interface AuditEvent {
+  /** eventKeyOf(): the event's id (list keys, the event sheet request). */
+  key: string;
   txId: string;
   occurredAt: string;
   /** Rows in the event (for record history: rows related to the record). */
@@ -255,20 +275,22 @@ export function countChildren(rows: readonly AuditRow[], primary: AuditRow | nul
   return [...counts.values()].sort((a, b) => Number(a.sideEffect) - Number(b.sideEffect) || b.count - a.count || a.tableName.localeCompare(b.tableName));
 }
 
-/** Groups rows (any order) into events by txId, newest first; the primary row by pickPrimaryRow. */
+/** Groups rows (any order) into events by eventKeyOf(), newest first; the primary row by pickPrimaryRow. */
 export function groupRowsIntoEvents(rows: readonly AuditRow[], refs: AuditRefs = {}): AuditEvent[] {
-  const byTx = new Map<string, AuditRow[]>();
+  const byEvent = new Map<string, AuditRow[]>();
   for (const row of rows) {
-    const list = byTx.get(row.txId);
+    const key = eventKeyOf(row);
+    const list = byEvent.get(key);
     if (list) list.push(row);
-    else byTx.set(row.txId, [row]);
+    else byEvent.set(key, [row]);
   }
   const events: AuditEvent[] = [];
-  for (const [txId, list] of byTx) {
+  for (const [key, list] of byEvent) {
     list.sort((a, b) => a.id - b.id);
     const primary = pickPrimaryRow(list) as AuditRow;
     events.push({
-      txId,
+      key,
+      txId: primary.txId,
       occurredAt: primary.occurredAt,
       rowCount: list.length,
       primary,
@@ -702,9 +724,14 @@ function parentContext(row: AuditRow, refs: AuditRefs): string {
   return text;
 }
 
+/**
+ * The record's amount for a headline: creates and deletes show it; an edit shows "old → new" only
+ * when the amount itself changed (an edit of the purpose is not about the amount).
+ */
 function amountText(row: AuditRow): string {
   const field = row.tableName === 'ChitFund' || row.tableName === 'ChitFundTemplate' ? 'totalAmount' : 'amount';
-  if (row.operation === 'UPDATE' && row.changedFields.includes(field)) {
+  if (row.operation === 'UPDATE') {
+    if (!row.changedFields.includes(field)) return '';
     return ` — ${formatFieldValue(row.tableName, field, row.oldData?.[field])} → ${formatFieldValue(row.tableName, field, row.newData?.[field])}`;
   }
   const value = rowData(row)[field];
@@ -747,6 +774,10 @@ export function describeEvent(event: Pick<AuditEvent, 'primary' | 'rowCount' | '
       const who = str(details.email) ?? (details.partnerId != null ? `partner #${details.partnerId}` : null);
       const why = str(details.reason)?.replace(/-/g, ' ');
       return `failed sign-in${who ? ` as ${who}` : ''}${why ? ` (${why})` : ''}`;
+    }
+    if (action === 'transactions.recalculate-balances') {
+      const count = typeof details.count === 'number' ? ` (${details.count.toLocaleString('en-IN')} ${details.count === 1 ? 'transaction' : 'transactions'})` : '';
+      return `recalculated running balances${count}`;
     }
     if (action.startsWith('export.')) {
       const what = EXPORT_LABELS[action.slice('export.'.length)] ?? action.slice('export.'.length).replace(/-/g, ' ');
