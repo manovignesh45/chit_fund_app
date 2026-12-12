@@ -8,7 +8,7 @@
 const integration = process.argv.includes('--integration');
 const PGSOCK = '/tmp/chit-recovery-pg-socket';
 const PGPORT = 55439;
-const DB_NAME = 'chit_recovery';
+const DB_NAME = process.env.AUDIT_TEST_DB || 'chit_recovery';
 const DB_URL = `postgresql://${encodeURIComponent(require('node:os').userInfo().username)}@localhost:${PGPORT}/${DB_NAME}?host=${PGSOCK}`;
 if (integration) process.env.DATABASE_URL = DB_URL;
 const assert = require('node:assert/strict');

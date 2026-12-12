@@ -8,7 +8,7 @@
 // DATABASE_URL at a closed port so nothing can ever reach a real database.
 process.env.TS_NODE_COMPILER_OPTIONS = JSON.stringify({ module: 'CommonJS', jsx: 'react-jsx' });
 const integration = process.argv.includes('--integration');
-const DB_URL = `postgresql://${encodeURIComponent(require('node:os').userInfo().username)}@localhost:55439/chit_recovery?host=/tmp/chit-recovery-pg-socket`;
+const DB_URL = `postgresql://${encodeURIComponent(require('node:os').userInfo().username)}@localhost:55439/${process.env.AUDIT_TEST_DB || 'chit_recovery'}?host=/tmp/chit-recovery-pg-socket`;
 // A small pool, so the leak checks really reuse connections.
 process.env.DATABASE_URL = integration ? `${DB_URL}&connection_limit=3` : 'postgresql://nobody@127.0.0.1:1/unit_tests_have_no_db';
 process.env.JWT_SECRET = 'audit-context-test-secret';
