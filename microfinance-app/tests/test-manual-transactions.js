@@ -278,6 +278,8 @@ let lockDatabase;
       withAudit: async (_ctx, fn) => prisma.$transaction(fn),
       recordEvent: async () => {},
     },
+    // The real per-owner lock (one $executeRaw on the transaction client, counted by the mock above).
+    "../../../lib/ledger/lock": load("lib/ledger/lock.ts"),
   }, { URL, Date });
   const today = new Date().toISOString().slice(0, 10);
   const post = (body) =>

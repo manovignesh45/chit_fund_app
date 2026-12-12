@@ -9,7 +9,8 @@ History tabs on loan, chit fund, member and transaction pages. API: `GET /api/au
   (`audit_row_change()`), whoever makes it: the app, nested Prisma writes, `deleteMany` cascades,
   scripts, psql. Audited: Transaction, Loan, ChitFund, Repayment, Contribution, Auction, Member,
   GlobalMember, AuctionBooking, ChitFundFixedAmount, ChitFundTemplate, PaymentSchedule, Partner,
-  User (password always stored as `[redacted]`), and LoanRecoveryEvent (inserts only).
+  User (password always stored as `[redacted]`), LoanTopUp (triggers added by
+  `20261213_ledger_reversals`), and LoanRecoveryEvent (inserts only).
   Not audited: Notification, Message, MessageReadState, EmailLog.
 - **TRUNCATE** of an audited table: one row per table (`operation = 'TRUNCATE'`, no record or data),
   `audit_table_truncate()`. `TRUNCATE ... CASCADE` logs every table it empties.

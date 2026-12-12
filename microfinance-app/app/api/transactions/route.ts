@@ -14,6 +14,7 @@ import { parseListParams } from '../../../lib/list/server';
 import { buildMeta, MAX_PAGE_SIZE } from '../../../lib/list/types';
 import { auditContext, type AuditContext } from '../../../lib/audit/context';
 import { recordEvent, setAuditContext, withAudit } from '../../../lib/audit/withAudit';
+import { lockPartnerBalances } from '../../../lib/ledger/lock';
 
 /** Sort keys accepted by the list (list contract); anything else keeps the legacy order. */
 const TRANSACTION_SORTS = {
@@ -132,15 +133,6 @@ export async function GET(request: NextRequest) {
 
 /** Window in which an identical manual entry is treated as an accidental double-submit. */
 const DUPLICATE_WINDOW_MS = 15_000;
-
-/**
- * Serialise manual balance-changing writes per data owner so two concurrent
- * entries cannot both read the same "current balance" and overwrite each other.
- */
-async function lockPartnerBalances(tx: any, userId: number) {
-  // Prisma binds JS integers as bigint; the two-key lock requires two int4 values.
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('partner-balance'), ${userId}::integer)`;
-}
 
 /**
  * Create a manual PARTNER_TO_PARTNER transfer or RECORD_AMOUNT credit/debit.

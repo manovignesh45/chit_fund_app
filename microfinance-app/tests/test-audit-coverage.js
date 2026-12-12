@@ -49,7 +49,7 @@ const EXTENSIONS = new Set(['.ts', '.tsx', '.js']);
 
 const AUDITED_MODELS = ['transaction', 'loan', 'repayment', 'chitFund', 'contribution', 'auction', 'member',
   'globalMember', 'auctionBooking', 'chitFundFixedAmount', 'chitFundTemplate', 'paymentSchedule', 'partner',
-  'user', 'loanRecoveryEvent'];
+  'user', 'loanRecoveryEvent', 'loanTopUp'];
 const AUDITED_TABLES = AUDITED_MODELS.map(m => m[0].toUpperCase() + m.slice(1));
 const WRITE_METHODS = ['create', 'createMany', 'update', 'updateMany', 'upsert', 'delete', 'deleteMany'];
 const GLOBAL_NAMES = ['prisma', 'prismaAny'];
@@ -61,6 +61,8 @@ const GLOBAL_NAMES = ['prisma', 'prismaAny'];
  * function must have no callers outside other dead functions.
  */
 const ALLOWLIST = [
+  { file: 'lib/ledger/index.ts', fn: 'appendEntry', writes: ['transaction.create'],
+    reason: 'TEMPORARY (ledger plan Phase 1a): tx helper with no app callers yet, and appendEntry refuses to run without audit context at runtime (assertAuditContext). This entry goes stale, so remove it, once Phase 2/3 call reverseEntry / reverseEntries / postAdjustment only from covered transactions' },
   { file: 'lib/timeUtils.ts', fn: 'recalculateCurrentMonths', writes: ['chitFund.update', 'loan.update'], noise: ['currentMonth'],
     reason: 'derived currentMonth, rewritten during reads; a noise column on ChitFund and Loan (trigger logs nothing)' },
   { file: 'lib/balanceCalculator.ts', fn: 'recalculateBalancesAfterDeletion', writes: ['transaction.update'], noise: ['partnerBalance', 'totalBalance'],
