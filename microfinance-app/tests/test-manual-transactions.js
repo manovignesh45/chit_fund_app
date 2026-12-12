@@ -271,6 +271,13 @@ let lockDatabase;
     "../../../lib/transactionExportNameGenerator": {},
     "../../../lib/notifications": { notifyOtherAdmins: async (n) => notifications.push(n), getActorName: async () => "Admin" },
     "../../../lib/transactionValidation": v,
+    // Audit context: stubs (the trigger side is covered by tests/test-audit-wiring-loans.js).
+    "../../../lib/audit/context": { auditContext: async (_req, action) => ({ source: "app", action, requestId: "test" }) },
+    "../../../lib/audit/withAudit": {
+      setAuditContext: async () => {},
+      withAudit: async (_ctx, fn) => prisma.$transaction(fn),
+      recordEvent: async () => {},
+    },
   }, { URL, Date });
   const today = new Date().toISOString().slice(0, 10);
   const post = (body) =>
@@ -403,6 +410,8 @@ let lockDatabase;
     "../../../../lib/auth": { getCurrentUserId: async () => classifyUser },
     "../../../../lib/transactionValidation": v,
     "../../../../lib/recordAmountCategories": cats,
+    "../../../../lib/audit/context": { auditContext: async (_req, action) => ({ source: "app", action, requestId: "test" }) },
+    "../../../../lib/audit/withAudit": { withAudit: async (_ctx, fn) => fn({ transaction: txModel }) },
   }, { URL });
   const listUnclassified = () => classifyRoute.GET({ url: "http://x/api/transactions/classify" });
   const listAll = () => classifyRoute.GET({ url: "http://x/api/transactions/classify?all=1" });

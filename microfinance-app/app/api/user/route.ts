@@ -4,6 +4,9 @@ import { compare, hash } from 'bcrypt';
 import { SignJWT, jwtVerify } from 'jose';
 import { isPrimaryAdmin, getActorUserId } from '../../../lib/auth';
 import { ensurePartnerLoginUsers, findPartnerLoginUser, getLoginPartners, findUserByEmailOrUsername } from '../../../lib/partnerLogins';
+import { auditContext, type AuditContext } from '../../../lib/audit/context';
+import { requireDeleteReason } from '../../../lib/audit/reason';
+import { withAudit, recordEvent } from '../../../lib/audit/withAudit';
 
 // Every failed sign-in (no such account, a role that may not sign in, an inactive partner,
 // a wrong password) gets this same 401, so the response does not reveal which accounts exist.
@@ -15,6 +18,39 @@ const DUMMY_PASSWORD_HASH = '$2b$10$4G/.YpXzF/JnsEzXJU5cmuVW5Rl4lp6X4x.rUCd9Urya
 
 function invalidCredentials() {
   return NextResponse.json({ error: INVALID_CREDENTIALS }, { status: 401 });
+}
+
+/**
+ * What a failed sign-in stores in the audit log. Never what was typed: a string that matched no
+ * account may be a password typed into the wrong box. An unknown identifier stores only the
+ * reason; one that matched an account stores that account's email as read from the database.
+ */
+function failedLoginDetails(user: { email: string } | null, reason: string): Record<string, unknown> {
+  return user ? { email: user.email, reason } : { reason };
+}
+
+type LoginAuditUser = { id: number; name: string; dataOwnerId: number | null; partnerId: number | null };
+
+/**
+ * Audit context for a sign-in attempt. The request may carry no token (or a stale one), so the
+ * identity comes from the account instead: on success the user who signed in is the actor; on
+ * failure there is no actor, but when the identifier matched an account its org owns the event,
+ * so that org can see attempts against its logins.
+ */
+async function loginAuditContext(
+  req: NextRequest,
+  action: string,
+  user: LoginAuditUser | null,
+  succeeded: boolean
+): Promise<AuditContext> {
+  const base = await auditContext(req, action);
+  return {
+    ...base,
+    actorUserId: succeeded && user ? user.id : null,
+    actorName: succeeded && user ? user.name : null,
+    actorPartnerId: succeeded && user ? user.partnerId : null,
+    dataOwnerId: user ? user.dataOwnerId ?? user.id : null,
+  };
 }
 
 const AUTH_COOKIE = {
@@ -138,8 +174,23 @@ const handlers = {
       const inactivePartner = user?.role === 'partner' && !!user.partner && !user.partner.isActive;
 
       if (!user || !roleAllowed || inactivePartner || !passwordMatch) {
+        // Awaited on every failure path alike (one INSERT), so timing does not depend on why.
+        const reason = !user
+          ? 'unknown-user'
+          : !passwordMatch
+            ? 'bad-password'
+            : !roleAllowed
+              ? 'role-not-allowed'
+              : 'inactive-partner';
+        await recordEvent(await loginAuditContext(req, 'auth.login.failed', user, false), 'auth.login.failed',
+          failedLoginDetails(user, reason));
         return invalidCredentials();
       }
+
+      await recordEvent(await loginAuditContext(req, 'auth.login', user, true), 'auth.login', {
+        email: user.email,
+        role: user.role,
+      });
 
       return createAuthSession({
         ...user,
@@ -172,8 +223,15 @@ const handlers = {
       const user = Number.isFinite(partnerId) ? await findPartnerLoginUser(partnerId) : null;
       const passwordMatch = await compare(password, user?.password ?? DUMMY_PASSWORD_HASH);
       if (!user || !passwordMatch) {
+        await recordEvent(await loginAuditContext(req, 'auth.partner-login.failed', user, false), 'auth.partner-login.failed',
+          failedLoginDetails(user, !user ? 'unknown-user' : 'bad-password'));
         return invalidCredentials();
       }
+
+      await recordEvent(await loginAuditContext(req, 'auth.partner-login', user, true), 'auth.partner-login', {
+        email: user.email,
+        role: user.role,
+      });
 
       return createAuthSession({
         ...user,
@@ -200,8 +258,15 @@ const handlers = {
   },
 
   // Logout handler
-  async logout() {
+  async logout(req: NextRequest) {
     try {
+      // Who is signing out comes from the token, read before the cookie is cleared. A request
+      // without a valid session has nobody to log out, so it is not recorded.
+      const ctx = await auditContext(req, 'auth.logout');
+      if (ctx.actorUserId != null) {
+        await recordEvent(ctx, 'auth.logout');
+      }
+
       // Create a response
       const response = NextResponse.json({ success: true });
 
@@ -310,7 +375,8 @@ const handlers = {
       // Partners that predate automatic login creation get theirs here (random password
       // until the admin sets one). Failure must not hide the list.
       try {
-        await ensurePartnerLoginUsers();
+        // One audited transaction per created login, attributed to the org they belong to.
+        await ensurePartnerLoginUsers(await auditContext(req, 'user.create'));
       } catch (error) {
         console.error('Error creating missing partner logins:', error);
       }
@@ -401,7 +467,8 @@ const handlers = {
       }
 
       const hashedPassword = await hash(password, 10);
-      const newUser = await prisma.user.create({
+      const ctx = await auditContext(req, 'user.create');
+      const newUser = await withAudit(ctx, (tx) => tx.user.create({
         data: {
           name,
           email,
@@ -418,7 +485,7 @@ const handlers = {
           partnerId: true,
           partner: { select: { id: true, name: true } },
         },
-      });
+      }));
 
       return NextResponse.json(newUser, { status: 201 });
     } catch (error) {
@@ -470,7 +537,10 @@ const handlers = {
         return NextResponse.json({ error: 'You can only delete users in your organization' }, { status: 403 });
       }
 
-      await prisma.user.delete({ where: { id: userToDelete.id } });
+      const ctx = await auditContext(req, 'user.delete');
+      const missingReason = requireDeleteReason(ctx);
+      if (missingReason) return missingReason;
+      await withAudit(ctx, (tx) => tx.user.delete({ where: { id: userToDelete.id } }));
 
       return NextResponse.json({ success: true });
     } catch (error) {
@@ -514,7 +584,8 @@ const handlers = {
       }
 
       const hashedPassword = await hash(newPassword, 10);
-      await prisma.user.update({ where: { id: target.id }, data: { password: hashedPassword } });
+      const ctx = await auditContext(req, 'user.set-password');
+      await withAudit(ctx, (tx) => tx.user.update({ where: { id: target.id }, data: { password: hashedPassword } }));
 
       return NextResponse.json({ success: true });
     } catch (error) {
@@ -553,10 +624,11 @@ const handlers = {
       }
 
       const hashedPassword = await hash(newPassword, 10);
-      await prisma.user.update({
+      const ctx = await auditContext(req, 'user.change-password');
+      await withAudit(ctx, (tx) => tx.user.update({
         where: { id: actorId },
         data: { password: hashedPassword },
-      });
+      }));
 
       return NextResponse.json({ success: true });
     } catch (error) {
@@ -580,7 +652,7 @@ export async function POST(req: NextRequest) {
       case 'partner-login':
         return handlers.partnerLogin(req);
       case 'logout':
-        return handlers.logout();
+        return handlers.logout(req);
       case 'create-user':
         return handlers.createUser(req);
       case 'delete-user':

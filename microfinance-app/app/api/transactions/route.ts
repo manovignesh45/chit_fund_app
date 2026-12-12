@@ -12,6 +12,8 @@ import { notifyOtherAdmins, getActorName } from '../../../lib/notifications';
 import { validateManualTransaction, isManualTransactionType, firstError, recordAmountCategoryLabel } from '../../../lib/transactionValidation';
 import { parseListParams } from '../../../lib/list/server';
 import { buildMeta, MAX_PAGE_SIZE } from '../../../lib/list/types';
+import { auditContext, type AuditContext } from '../../../lib/audit/context';
+import { recordEvent, setAuditContext, withAudit } from '../../../lib/audit/withAudit';
 
 /** Sort keys accepted by the list (list contract); anything else keeps the legacy order. */
 const TRANSACTION_SORTS = {
@@ -151,7 +153,8 @@ async function handleManualTransaction(
   currentUserId: number,
   actorUserId: number,
   activePartner: { id: number; name: string },
-  body: any
+  body: any,
+  ctx: AuditContext
 ) {
   const validation = validateManualTransaction(body);
   if ('errors' in validation) {
@@ -183,6 +186,7 @@ async function handleManualTransaction(
 
   const result = await prisma.$transaction(async (tx) => {
     await lockPartnerBalances(tx, currentUserId);
+    await setAuditContext(tx, ctx);
 
     // Reject accidental double-submits (double tap, network retry) of the exact same entry.
     const duplicate = await tx.transaction.findFirst({
@@ -377,7 +381,10 @@ export async function POST(request: NextRequest) {
     
     // Manual partner entries carry money between partners and must be fully auditable.
     if (isManualTransactionType(type)) {
-      return await handleManualTransaction(currentUserId, actorUserId, activePartner, body);
+      const manualAction = type === TRANSACTION_TYPES_CONFIG.PARTNER_TO_PARTNER
+        ? 'transaction.create.partner-transfer'
+        : 'transaction.create.record-amount';
+      return await handleManualTransaction(currentUserId, actorUserId, activePartner, body, await auditContext(request, manualAction));
     }
 
     let fromPartnerId: number | null = null;
@@ -500,7 +507,8 @@ export async function POST(request: NextRequest) {
     );
 
     // Save the transaction using the new ID-based foreign keys
-    const transaction = await prisma.transaction.create({
+    const ctx = await auditContext(request, 'transaction.create');
+    const transaction = await withAudit(ctx, (tx) => tx.transaction.create({
       data: {
         type,
         amount: parseFloat(amount),
@@ -526,7 +534,7 @@ export async function POST(request: NextRequest) {
         fromPartner: true, // Include full partner objects in the response
         toPartner: true,
       }
-    });
+    }));
 
     const actorName = await getActorName(actorUserId);
     await notifyOtherAdmins({
@@ -1187,6 +1195,15 @@ async function handleEmailExport(request: NextRequest) {
         content: excelBuffer,
         contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
       }]
+    });
+
+    // Audit log: what was exported and how (filters, count), never the rows or the recipients' addresses.
+    await recordEvent(await auditContext(request, 'export.transactions'), 'export.transactions', {
+      format: 'xlsx',
+      delivery: 'email',
+      count: totalTransactions,
+      recipientCount: recipients.length,
+      filters: { partner, type, member, startDate, endDate, advType, advMember, advEntity, advSubType, q },
     });
 
     return NextResponse.json({

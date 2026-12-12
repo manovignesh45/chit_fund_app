@@ -127,9 +127,9 @@ function AuctionsView() {
     void invalidateChitFundAuctions(fund.id);
   };
 
-  const deleteAuction = async () => {
+  const deleteAuction = async (reason = '') => {
     if (!toDelete) return;
-    await chitFundWrites.deleteAuction(fund.id, toDelete.id);
+    await chitFundWrites.deleteAuction(fund.id, toDelete.id, reason);
     toast.success('Auction deleted', { description: `Month ${toDelete.month} · ${toDelete.winner?.globalMember?.name ?? `Member ID: ${toDelete.winnerId}`}` });
     await invalidateChitFundAuctions(fund.id);
   };
@@ -292,6 +292,7 @@ function AuctionsView() {
         title="Delete this auction?"
         description="Are you sure you want to delete this auction? This action cannot be undone."
         confirmLabel="Delete"
+        requireReason
         onConfirm={deleteAuction}
       >
         {toDelete ? (

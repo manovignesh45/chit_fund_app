@@ -22,6 +22,8 @@ import { getActivitiesList, parseActivitiesQuery, wantsActivitiesList } from '..
 import { MAX_PAGE_SIZE } from '../../../../lib/list/types';
 import { computeAmountFlowTally } from '../../../../lib/amountFlowTally';
 import { getBalanceSummary } from '../../../../lib/balanceCalculator';
+import { auditContext } from '../../../../lib/audit/context';
+import { recordEvent } from '../../../../lib/audit/withAudit';
 
 // Use ISR with a 5-minute revalidation period
 export const revalidate = 300; // 5 minutes
@@ -2246,6 +2248,16 @@ async function exportFinancialData(request: NextRequest, currentUserId: number) 
 
     console.timeEnd(timerLabel);
 
+    // Audit: the export's parameters only, no report data. Never throws.
+    await recordEvent(await auditContext(request, 'export.dashboard'), 'export.dashboard', {
+      format: 'xlsx',
+      duration,
+      limit,
+      period: period ?? null,
+      startDate: startDate.toISOString(),
+      endDate: endDate.toISOString(),
+    });
+
     return new NextResponse(new Uint8Array(excelBuffer), {
       status: 200,
       headers: headers
@@ -3150,6 +3162,20 @@ async function handleEmailExport(request: NextRequest, currentUserId: number) {
         content: excelBuffer,
         contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
       }]
+    });
+
+    // Audit: where the report went and its parameters, no report data. Never throws.
+    const recipientList: string[] = (Array.isArray(recipients) ? recipients : [recipients]).map((r: unknown) => String(r));
+    await recordEvent(await auditContext(request, 'export.dashboard-email'), 'export.dashboard-email', {
+      format: 'xlsx',
+      method: request.method,
+      duration,
+      limit,
+      period: period ?? null,
+      startDate: startDate.toISOString(),
+      endDate: endDate.toISOString(),
+      recipientCount: recipientList.length,
+      recipients: recipientList.slice(0, 20).map((r) => r.slice(0, 200)),
     });
 
     return NextResponse.json({

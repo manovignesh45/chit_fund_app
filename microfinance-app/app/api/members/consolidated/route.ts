@@ -8,6 +8,9 @@ import { buildDueAccounts } from '../../../../lib/duesAccounts';
 import { parseListParams, type SortTarget } from '../../../../lib/list/server';
 import { buildMeta, MAX_PAGE_SIZE } from '../../../../lib/list/types';
 import { buildMemberSummary } from '../../../../lib/memberInsights';
+import { auditContext } from '../../../../lib/audit/context';
+import { requireDeleteReason } from '../../../../lib/audit/reason';
+import { withAudit } from '../../../../lib/audit/withAudit';
 import { getMemberTimeline, parseTimelineQuery } from '../../../../lib/memberTimeline';
 
 // List-contract sort keys for the members list (stored columns, plus relation counts that
@@ -676,7 +679,8 @@ async function createMember(request: NextRequest, currentUserId: number) {
     }
 
     // Create the global member
-    const member = await prisma.globalMember.create({
+    const ctx = await auditContext(request, 'member.create');
+    const member = await withAudit(ctx, (tx) => tx.globalMember.create({
       data: {
         name: body.name,
         contact: body.contact,
@@ -685,7 +689,7 @@ async function createMember(request: NextRequest, currentUserId: number) {
         notes: body.notes || null,
         createdById: currentUserId,
       },
-    });
+    }));
 
     const actorUserId = (await getActorUserId(request)) ?? currentUserId;
     const actorName = await getActorName(actorUserId);
@@ -745,7 +749,8 @@ async function updateMember(request: NextRequest, id: number, currentUserId: num
     }
 
     // Update the global member
-    const member = await prisma.globalMember.update({
+    const ctx = await auditContext(request, 'member.update');
+    const member = await withAudit(ctx, (tx) => tx.globalMember.update({
       where: { id },
       data: {
         name: body.name,
@@ -754,7 +759,7 @@ async function updateMember(request: NextRequest, id: number, currentUserId: num
         address: body.address || null,
         notes: body.notes || null,
       },
-    });
+    }));
 
     return NextResponse.json(member);
   } catch (error) {
@@ -815,9 +820,12 @@ async function deleteMember(request: NextRequest, id: number, currentUserId: num
     }
 
     // Delete the global member
-    await prisma.globalMember.delete({
+    const ctx = await auditContext(request, 'member.delete');
+    const missingReason = requireDeleteReason(ctx);
+    if (missingReason) return missingReason;
+    await withAudit(ctx, (tx) => tx.globalMember.delete({
       where: { id },
-    });
+    }));
 
     return NextResponse.json({ message: 'Member deleted successfully' });
   } catch (error) {

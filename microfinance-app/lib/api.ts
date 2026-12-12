@@ -1,6 +1,7 @@
 // API utility functions for client components
 import { invalidateDashboardCache } from './dashboardCache';
 import { clearAllCaches } from './query/invalidate';
+import { withReason } from './query/reason';
 
 // Base URL for API requests
 // Use relative URL to avoid CORS issues
@@ -144,7 +145,7 @@ export const chitFundAPI = {
     body: JSON.stringify(data),
   }),
 
-  delete: (id: number) => fetchAPI<any>(`/chit-funds/consolidated?action=delete&id=${id}`, {
+  delete: (id: number, reason: string) => fetchAPI<any>(`/chit-funds/consolidated?action=delete&id=${id}${withReason(reason)}`, {
     method: 'DELETE',
     body: JSON.stringify({}),
   }),
@@ -166,8 +167,8 @@ export const chitFundAPI = {
       body: JSON.stringify(data),
     }),
 
-  deleteMember: (id: number, memberId: number) =>
-    fetchAPI<any>(`/chit-funds/consolidated?action=delete-member&id=${id}&memberId=${memberId}`, {
+  deleteMember: (id: number, memberId: number, reason: string) =>
+    fetchAPI<any>(`/chit-funds/consolidated?action=delete-member&id=${id}&memberId=${memberId}${withReason(reason)}`, {
       method: 'DELETE',
       body: JSON.stringify({}),
     }),
@@ -190,8 +191,8 @@ export const chitFundAPI = {
       body: JSON.stringify({ contributionId, ...data }),
     }),
 
-  deleteContribution: (id: number, contributionId: number) =>
-    fetchAPI<any>(`/chit-funds/consolidated?action=delete-contribution&id=${id}`, {
+  deleteContribution: (id: number, contributionId: number, reason: string) =>
+    fetchAPI<any>(`/chit-funds/consolidated?action=delete-contribution&id=${id}${withReason(reason)}`, {
       method: 'DELETE',
       body: JSON.stringify({ contributionId }),
     }),
@@ -211,8 +212,8 @@ export const chitFundAPI = {
       body: JSON.stringify({ auctionId, ...data }),
     }),
 
-  deleteAuction: (id: number, auctionId: number) =>
-    fetchAPI<any>(`/chit-funds/consolidated?action=delete-auction&id=${id}`, {
+  deleteAuction: (id: number, auctionId: number, reason: string) =>
+    fetchAPI<any>(`/chit-funds/consolidated?action=delete-auction&id=${id}${withReason(reason)}`, {
       method: 'DELETE',
       body: JSON.stringify({ auctionId }),
     }),
@@ -244,7 +245,7 @@ export const loanAPI = {
     body: JSON.stringify(data),
   }),
 
-  delete: (id: number) => fetchAPI<any>(`/loans/consolidated?action=delete&id=${id}`, {
+  delete: (id: number, reason: string) => fetchAPI<any>(`/loans/consolidated?action=delete&id=${id}${withReason(reason)}`, {
     method: 'DELETE',
     body: JSON.stringify({}),
   }),
@@ -257,12 +258,12 @@ export const loanAPI = {
     body: JSON.stringify(data),
   }),
 
-  deleteRepayment: (id: number, repaymentId: number) => fetchAPI<any>(`/loans/consolidated?action=delete-repayment&id=${id}`, {
+  deleteRepayment: (id: number, repaymentId: number, reason: string) => fetchAPI<any>(`/loans/consolidated?action=delete-repayment&id=${id}${withReason(reason)}`, {
     method: 'DELETE',
     body: JSON.stringify({ repaymentId }),
   }),
 
-  deleteRepayments: (id: number, repaymentIds: number[]) => fetchAPI<any>(`/loans/consolidated?action=delete-repayment&id=${id}`, {
+  deleteRepayments: (id: number, repaymentIds: number[], reason: string) => fetchAPI<any>(`/loans/consolidated?action=delete-repayment&id=${id}${withReason(reason)}`, {
     method: 'DELETE',
     body: JSON.stringify({ repaymentIds }),
   }),
@@ -451,7 +452,7 @@ export const memberAPI = {
     body: JSON.stringify(data),
   }),
 
-  delete: (id: number) => fetchAPI<any>(`/members/consolidated?action=delete&id=${id}`, {
+  delete: (id: number, reason: string) => fetchAPI<any>(`/members/consolidated?action=delete&id=${id}${withReason(reason)}`, {
     method: 'DELETE',
     body: JSON.stringify({}),
   }),

@@ -1,6 +1,15 @@
 import { computeLoanDuePeriods, getLoanDueDate, summarizePeriods } from './duesTracker';
 import { calculateTransactionBalance, getCurrentPartnerBalance, getCurrentTotalBalance } from './balanceCalculator';
 import { NON_RECOVERABLE, RecoveryError, money, requiredReason, recoveryAllocation, roundMoney } from './loanRecovery';
+import type { AuditContext } from './audit/context';
+import { setAuditContext } from './audit/withAudit';
+
+export const RECOVERY_ACTIONS = ['mark', 'collect', 'settle', 'restore', 'reverse'] as const;
+
+/** Audit action name for a recovery request body: 'loan.recovery.<action>', or 'loan.recovery' for an invalid action. */
+export function recoveryAuditAction(action: unknown): string {
+  return (RECOVERY_ACTIONS as readonly unknown[]).includes(action) ? `loan.recovery.${action}` : 'loan.recovery';
+}
 
 // Running balances in this app follow entry order, including backdated receipts.
 // Reversals remove the erroneous cash entry and replay the ledger atomically.
@@ -31,22 +40,26 @@ export function collectionPreview(loan: any, asOf = new Date()) {
   return { ...summarizePeriods(accounts), duesAtMark: summarizePeriods(dueAtMark).totalOutstanding, periods: accounts };
 }
 
-/** All state, audit, repayment and cash changes commit together. db is also injectable for integration tests. */
+/**
+ * All state, audit, repayment and cash changes commit together. db is also injectable for integration tests.
+ * context.audit (from auditContext in the route) attributes the transaction's row changes in the audit log.
+ */
 export async function changeLoanRecovery(db: any, context: {
-  ownerId: number; actorId: number; linkedPartnerId: number | null; entryPartnerName: string;
+  ownerId: number; actorId: number; linkedPartnerId: number | null; entryPartnerName: string; audit?: AuditContext;
 }, loanId: number, body: any) {
-  const { ownerId, actorId, linkedPartnerId, entryPartnerName } = context;
+  const { ownerId, actorId, linkedPartnerId, entryPartnerName, audit } = context;
   const reason = requiredReason(body.reason);
   if (typeof body.requestId !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(body.requestId)) {
     throw new RecoveryError('A valid request ID is required');
   }
-  if (!['mark', 'collect', 'settle', 'restore', 'reverse'].includes(body.action)) throw new RecoveryError('Invalid recovery action');
+  if (!(RECOVERY_ACTIONS as readonly unknown[]).includes(body.action)) throw new RecoveryError('Invalid recovery action');
   const requestSignature = JSON.stringify([body.action, reason, body.principal, body.interest, body.unpaidInterest, body.notes, body.paidDate, body.collectorId, body.repaymentId, body.confirmRestore, body.confirmSettlement]);
 
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       return await db.$transaction(async (tx: any) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('partner-balance'), ${ownerId}::integer)`;
+        if (audit) await setAuditContext(tx, audit);
         const loan = await tx.loan.findFirst({ where: { id: loanId, createdById: ownerId }, include: { repayments: true, borrower: true } });
         if (!loan) throw new RecoveryError('Loan not found', 404);
         const previous = await tx.loanRecoveryEvent.findUnique({ where: { loanId_requestId: { loanId, requestId: body.requestId } } });

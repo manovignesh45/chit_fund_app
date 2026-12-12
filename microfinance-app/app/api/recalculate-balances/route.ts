@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getCurrentUserId } from '../../../lib/auth';
 import prisma from '../../../lib/prisma';
+import { auditContext } from '../../../lib/audit/context';
+import { recordEvent } from '../../../lib/audit/withAudit';
 
 /**
  * API endpoint to recalculate all transaction balances for the current user
@@ -40,7 +42,10 @@ export async function POST(request: NextRequest) {
     let totalBalance = 0;
     const partnerBalances = new Map<number, number>();
 
-    // Process each transaction in chronological order
+    // Process each transaction in chronological order. Each update commits on its own (no wrapping
+    // transaction: a full-ledger rewrite must not hold row locks on every Transaction row or roll
+    // back as a whole). Only partnerBalance/totalBalance change, which are noise columns for the
+    // audit trigger, so these writes add no audit rows; one event below records the action.
     for (let i = 0; i < transactions.length; i++) {
       const transaction = transactions[i];
       
@@ -131,6 +136,9 @@ export async function POST(request: NextRequest) {
         }
       });
     }
+
+    await recordEvent(await auditContext(request, 'transactions.recalculate-balances'),
+      'transactions.recalculate-balances', { count: transactions.length });
 
     console.log(`  ✅ Balance recalculation completed`);
     console.log(`  📊 Final total balance: ₹${totalBalance.toLocaleString()}`);

@@ -142,11 +142,11 @@ function ChitFundsList() {
     void summary.mutate();
   };
 
-  const deleteFund = async (fund: ChitFundRecord) => {
+  const deleteFund = async (fund: ChitFundRecord, reason: string) => {
     prefetch.cancel();
     prefetch.forget(fund.id);
     try {
-      await chitFundWrites.remove(fund.id);
+      await chitFundWrites.remove(fund.id, reason);
     } catch (error) {
       throw new Error(errorMessage(error) ?? 'Failed to delete chit fund');
     }
@@ -173,8 +173,9 @@ function ChitFundsList() {
     }
   };
 
-  // One request at a time, in selection order; HTTP errors count as failures.
-  const bulkDelete = async () => {
+  // One request at a time, in selection order; HTTP errors count as failures. The one reason
+  // asked for is sent with each delete.
+  const bulkDelete = async (reason = '') => {
     const ids = bulkIds ?? [];
     prefetch.cancel();
     ids.forEach(prefetch.forget);
@@ -182,7 +183,7 @@ function ChitFundsList() {
     let deleted = 0;
     for (const id of ids) {
       try {
-        await chitFundWrites.remove(id);
+        await chitFundWrites.remove(id, reason);
         deleted += 1;
       } catch (error) {
         failures.push(`${nameOf(id)}: ${errorMessage(error) ?? 'Unknown error'}`);
@@ -221,7 +222,8 @@ function ChitFundsList() {
             title: `Delete ${fund.name}?`,
             description: deleteDescription(1),
             confirmLabel: 'Delete chit fund',
-            onConfirm: () => deleteFund(fund),
+            requireReason: true,
+            onConfirm: (reason = '') => deleteFund(fund, reason),
           },
         },
       ]}
@@ -524,6 +526,7 @@ function ChitFundsList() {
         title={`Delete ${bulkIds?.length ?? 0} chit ${bulkIds?.length === 1 ? 'fund' : 'funds'}?`}
         description={deleteDescription(bulkIds?.length ?? 0)}
         confirmLabel="Delete selected"
+        requireReason
         onConfirm={bulkDelete}
       />
     </div>

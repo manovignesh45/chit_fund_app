@@ -638,9 +638,10 @@ function ContributionsView() {
         title="Delete this contribution?"
         description="Are you sure you want to delete this contribution? This action cannot be undone."
         confirmLabel="Delete"
-        onConfirm={async () => {
+        requireReason
+        onConfirm={async (reason = '') => {
           if (!deleteRow) return;
-          await writes.remove(deleteRow.id, names.get(deleteRow.memberId)?.globalMemberId);
+          await writes.remove(deleteRow.id, reason, names.get(deleteRow.memberId)?.globalMemberId);
           toast.success('Contribution deleted', { description: `${memberName(deleteRow.memberId)} · Month ${deleteRow.month}` });
         }}
       >

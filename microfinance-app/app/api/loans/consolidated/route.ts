@@ -19,6 +19,9 @@ import { PublicError, errorResponse } from "../../../../lib/apiError";
 import { parseListParams, type SortTarget } from "../../../../lib/list/server";
 import { buildMeta, MAX_PAGE_SIZE } from "../../../../lib/list/types";
 import { formatMoney } from "../../../../lib/format";
+import { auditContext } from "../../../../lib/audit/context";
+import { requireDeleteReason } from "../../../../lib/audit/reason";
+import { recordEvent, setAuditContext, withAudit } from "../../../../lib/audit/withAudit";
 
 /** ₹30,000 for whole rupees, ₹30,000.50 when there are paise. */
 function noteMoney(value: number): string {
@@ -782,6 +785,16 @@ async function getPaymentSchedules(
   }
 }
 
+/** Audit log event for a loans export: what was exported (scope, count, loan ids), never the row data. Never throws. */
+async function recordLoansExport(request: NextRequest, scope: "single" | "all" | "selected", loans: { id: number }[]) {
+  try {
+    const ctx = await auditContext(request, "export.loans");
+    await recordEvent(ctx, "export.loans", { format: "xlsx", scope, count: loans.length, loanIds: loans.map((loan) => loan.id) });
+  } catch (error) {
+    console.error("Audit: failed to record loans export:", error);
+  }
+}
+
 // Handler for exporting a loan
 async function exportLoan(
   request: NextRequest,
@@ -809,6 +822,7 @@ async function exportLoan(
     // Generate Excel file
     const workbook = await generateLoansExcel([loan]);
     const buffer = await workbook.xlsx.writeBuffer();
+    await recordLoansExport(request, "single", [loan]);
 
     // Format current date for filename
     const today = new Date();
@@ -845,6 +859,7 @@ async function exportAllLoans(request: NextRequest, currentUserId: number) {
     // Generate Excel file
     const workbook = await generateLoansExcel(loans);
     const buffer = await workbook.xlsx.writeBuffer();
+    await recordLoansExport(request, "all", loans);
 
     // Format current date for filename
     const today = new Date();
@@ -894,6 +909,7 @@ async function exportSelectedLoans(
     // Generate Excel file
     const workbook = await generateLoansExcel(loans);
     const buffer = await workbook.xlsx.writeBuffer();
+    await recordLoansExport(request, "selected", loans);
 
     // Format current date for filename
     const today = new Date();
@@ -1088,7 +1104,8 @@ async function createLoan(request: NextRequest, currentUserId: number) {
     }
 
     // ... (Validation and globalMember logic remains the same) ...
-     let globalMember;
+    const ctx = await auditContext(request, "loan.create");
+    let globalMember: any = null;
     if (body.globalMemberId) {
       // Owner filter: a member id from the request must belong to this account's data.
       const globalMemberId = parseInt(body.globalMemberId);
@@ -1103,16 +1120,6 @@ async function createLoan(request: NextRequest, currentUserId: number) {
           { status: 404 }
         );
       }
-    } else {
-      globalMember = await prisma.globalMember.create({
-        data: {
-          name: body.borrowerName,
-          contact: body.contact,
-          email: body.email || null,
-          address: body.address || null,
-          createdById: currentUserId,
-        },
-      });
     }
 
     const disbursementDate = new Date(body.disbursementDate);
@@ -1166,8 +1173,19 @@ async function createLoan(request: NextRequest, currentUserId: number) {
       );
     }
 
-    // Use Prisma transaction to create both transactions and loan atomically
-    const result = await prisma.$transaction(async (tx) => {
+    // Use Prisma transaction to create the borrower (when new), both transactions and the loan atomically
+    const result = await withAudit(ctx, async (tx) => {
+      // 0. A new borrower is created in the same transaction as the loan
+      const borrower = globalMember ?? await tx.globalMember.create({
+        data: {
+          name: body.borrowerName,
+          contact: body.contact,
+          email: body.email || null,
+          address: body.address || null,
+          createdById: currentUserId,
+        },
+      });
+
       // 1. Create the LOAN_DISBURSEMENT transaction (gross: the full loan amount)
       const disbursementTransaction = await tx.transaction.create({
         data: {
@@ -1186,7 +1204,7 @@ async function createLoan(request: NextRequest, currentUserId: number) {
           // Nest the Loan creation here
           loan: {
             create: {
-              borrowerId: globalMember.id,
+              borrowerId: borrower.id,
               loanType: body.loanType,
               amount: loanAmount,
               interestRate: parseFloat(body.interestRate),
@@ -1239,7 +1257,7 @@ async function createLoan(request: NextRequest, currentUserId: number) {
         });
       }
 
-      return { disbursementTransaction, documentChargeTransaction };
+      return { disbursementTransaction, documentChargeTransaction, borrower };
     });
 
     const createdTransaction = result.disbursementTransaction;
@@ -1256,7 +1274,7 @@ async function createLoan(request: NextRequest, currentUserId: number) {
 
     const actorUserId = (await getActorUserId(request)) ?? currentUserId;
     const actorName = await getActorName(actorUserId);
-    const borrowerName = loan.borrower?.name ?? globalMember?.name ?? 'a borrower';
+    const borrowerName = loan.borrower?.name ?? result.borrower?.name ?? 'a borrower';
     await notifyOtherAdmins({
       actorId: actorUserId,
       type: 'loan_created',
@@ -1283,8 +1301,10 @@ async function createLoan(request: NextRequest, currentUserId: number) {
 async function addRepayment(request: NextRequest, id: number, currentUserId: number) {
   try {
     const requestBody = await request.json();
+    const ctx = await auditContext(request, "repayment.create");
     const result = await prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('partner-balance'), ${currentUserId}::integer)`;
+      await setAuditContext(tx, ctx);
       const {
         amount,
         paidDate,
@@ -1507,66 +1527,70 @@ async function updateLoan(
       return NextResponse.json({ error: 'Use the recovery actions for loans with recovery history' }, { status: 409 });
     }
 
-    // Update the global member if needed
-    if (body.borrowerName || body.contact) {
-      await prismaAny.globalMember.update({
-        where: { id: currentLoan.borrowerId },
+    // The borrower and loan edits commit together, attributed in the audit log.
+    const ctx = await auditContext(request, "loan.update");
+    const loan = await withAudit(ctx, async (tx) => {
+      // Update the global member if needed
+      if (body.borrowerName || body.contact) {
+        await tx.globalMember.update({
+          where: { id: currentLoan.borrowerId },
+          data: {
+            name: body.borrowerName || currentLoan.borrower.name,
+            contact: body.contact || currentLoan.borrower.contact,
+            email:
+              body.email !== undefined ? body.email : currentLoan.borrower.email,
+            address:
+              body.address !== undefined
+                ? body.address
+                : currentLoan.borrower.address,
+          },
+        });
+      }
+
+      // Update the loan
+      return (tx as any).loan.update({
+        where: { id, nonRecoverableAt: null, updatedAt: currentLoan.updatedAt },
         data: {
-          name: body.borrowerName || currentLoan.borrower.name,
-          contact: body.contact || currentLoan.borrower.contact,
-          email:
-            body.email !== undefined ? body.email : currentLoan.borrower.email,
-          address:
-            body.address !== undefined
-              ? body.address
-              : currentLoan.borrower.address,
+          loanType: body.loanType,
+          amount: body.amount ? parseFloat(body.amount) : undefined,
+          interestRate: body.interestRate
+            ? parseFloat(body.interestRate)
+            : undefined,
+          interestPercentage: body.interestPercentage
+            ? parseFloat(body.interestPercentage)
+            : undefined,
+          documentCharge:
+            body.documentCharge !== undefined
+              ? parseFloat(body.documentCharge)
+              : undefined,
+          installmentAmount:
+            body.installmentAmount !== undefined
+              ? parseFloat(body.installmentAmount)
+              : undefined,
+          duration: body.duration ? parseInt(body.duration) : undefined,
+          disbursementDate: body.disbursementDate
+            ? new Date(body.disbursementDate)
+            : undefined,
+          repaymentType: body.repaymentType,
+          remainingAmount: body.remainingAmount
+            ? parseFloat(body.remainingAmount)
+            : undefined,
+          status: body.status,
+          purpose: body.purpose,
+          // Add support for updating currentMonth
+          currentMonth:
+            body.currentMonth !== undefined
+              ? parseInt(body.currentMonth)
+              : undefined,
+        },
+        include: {
+          borrower: true,
         },
       });
-    }
-
-
-    // Update the loan
-    const loan = await prismaAny.loan.update({
-      where: { id, nonRecoverableAt: null, updatedAt: currentLoan.updatedAt },
-      data: {
-        loanType: body.loanType,
-        amount: body.amount ? parseFloat(body.amount) : undefined,
-        interestRate: body.interestRate
-          ? parseFloat(body.interestRate)
-          : undefined,
-        interestPercentage: body.interestPercentage
-          ? parseFloat(body.interestPercentage)
-          : undefined,
-        documentCharge:
-          body.documentCharge !== undefined
-            ? parseFloat(body.documentCharge)
-            : undefined,
-        installmentAmount:
-          body.installmentAmount !== undefined
-            ? parseFloat(body.installmentAmount)
-            : undefined,
-        duration: body.duration ? parseInt(body.duration) : undefined,
-        disbursementDate: body.disbursementDate
-          ? new Date(body.disbursementDate)
-          : undefined,
-        repaymentType: body.repaymentType,
-        remainingAmount: body.remainingAmount
-          ? parseFloat(body.remainingAmount)
-          : undefined,
-        status: body.status,
-        purpose: body.purpose,
-        // Add support for updating currentMonth
-        currentMonth:
-          body.currentMonth !== undefined
-            ? parseInt(body.currentMonth)
-            : undefined,
-      },
-      include: {
-        borrower: true,
-      },
     });
 
-    // Recalculate the next payment date based on the updated loan details
+    // Recalculate the next payment date based on the updated loan details.
+    // Only a derived column changes here (no audit row), so this stays outside the transaction.
     try {
       const nextPaymentDate = await calculateNextPaymentDate(id);
 
@@ -1605,7 +1629,11 @@ async function deleteLoan(request: NextRequest, id: number, currentUserId: numbe
     // --- REFACTORED DELETION LOGIC ---
     // Use Prisma's $transaction to ensure all related data is deleted atomically.
     // Increased timeout to 15 seconds for complex deletion operations
+    const ctx = await auditContext(request, "loan.delete");
+    const missingReason = requireDeleteReason(ctx);
+    if (missingReason) return missingReason;
     const transactionData = await prisma.$transaction(async (tx) => {
+      await setAuditContext(tx, ctx);
       // 1. Fetch the loan and its related repayment and transaction IDs
       const existingLoan = await tx.loan.findUnique({
         where: { id },
@@ -1789,8 +1817,12 @@ async function deleteRepayment(request: NextRequest, id: number, currentUserId: 
         const body = await request.json();
         // Set inside the transaction callback; read after it commits.
         const deleted: { ledgerEntry: { date: Date; id: number } | null } = { ledgerEntry: null };
+        const ctx = await auditContext(request, "repayment.delete");
+        const missingReason = requireDeleteReason(ctx);
+        if (missingReason) return missingReason;
         const response = await prisma.$transaction(async (tx) => {
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('partner-balance'), ${currentUserId}::integer)`;
+          await setAuditContext(tx, ctx);
           const loanId = id;
           const repaymentId = body.repaymentId;
 

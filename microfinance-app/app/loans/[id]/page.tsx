@@ -7,7 +7,8 @@
  * non-blocking POST update-overdue as before. update-overdue rewrites the loan row, so
  * the loan is refetched once it returns; otherwise its `updatedAt` is stale and every
  * recovery action fails with "This loan changed" (the Phase 3 behaviour).
- * Schedules load when their tab is first opened; the payment form when its tab is.
+ * Schedules load when their tab is first opened; the payment form and the History tab (audit log
+ * of the loan and its repayments, schedules and transactions) when theirs is.
  */
 import * as React from 'react';
 import Link from 'next/link';
@@ -18,6 +19,7 @@ import { Ban, CalendarClock, Eye, EyeOff, FileDown, ListOrdered, Pencil, Plus, R
 import LoanRecoveryPanel from '@/app/components/loans/LoanRecoveryPanel';
 import RepaymentForm from '@/app/components/loans/RepaymentForm';
 import SwipeableTabs from '@/app/components/SwipeableTabs';
+import { RecordHistoryPanel, RecordHistorySkeleton } from '@/app/components/audit/RecordHistoryPanel';
 import { ScheduleTable, Updating, useQuickPay, useRecordPayment, withPending } from '@/app/components/loans/payments';
 import { invalidateLoan, invalidateLoans, loanWrites, useLoan, useLoanSchedules, type LoanRecord } from '@/lib/query/loans';
 import { ApiError } from '@/lib/query/fetcher';
@@ -39,7 +41,7 @@ import { UrlTabs, useUrlTabs } from '@/components/kit/url-tabs';
 import { cn } from '@/lib/utils';
 import { formatDate } from '@/lib/format';
 
-const TABS = ['details', 'schedule', 'payment'] as const;
+const TABS = ['details', 'schedule', 'payment', 'history'] as const;
 type Tab = (typeof TABS)[number];
 const NON_RECOVERABLE = 'Non-Recoverable';
 
@@ -184,8 +186,8 @@ function LoanDetail() {
     }
   };
 
-  const deleteLoan = async () => {
-    await loanWrites.remove(loan.id);
+  const deleteLoan = async (reason = '') => {
+    await loanWrites.remove(loan.id, reason);
     toast.success('Loan deleted', { description: loan.borrower?.name });
     void invalidateLoans(loan.borrowerId);
     router.push('/loans');
@@ -207,6 +209,7 @@ function LoanDetail() {
               title: 'Delete this loan?',
               description: `${loan.borrower?.name ?? 'This loan'} · disbursed ${formatDate(loan.disbursementDate)}. This action cannot be undone. Loans with repayments must have them deleted first.`,
               confirmLabel: 'Delete loan',
+              requireReason: true,
               onConfirm: deleteLoan,
             },
           },
@@ -342,6 +345,7 @@ function LoanDetail() {
           { value: 'details', label: 'Loan details' },
           { value: 'schedule', label: 'Payment schedule' },
           { value: 'payment', label: 'Record payment' },
+          { value: 'history', label: 'History' },
         ]}
       />
 
@@ -408,6 +412,14 @@ function LoanDetail() {
             <SectionCard title="Record payment">
               <Skeleton className="h-40 w-full" />
             </SectionCard>
+          )
+        )}
+        {panel(
+          'history',
+          visited.has('history') ? (
+            <RecordHistoryPanel table="Loan" recordId={loan.id} noun="loan" related="repayments, payment schedules, recovery events and their transactions" />
+          ) : (
+            <RecordHistorySkeleton />
           )
         )}
       </SwipeableTabs>

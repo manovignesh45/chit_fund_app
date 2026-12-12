@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '../../../../../lib/prisma';
 import { getCurrentUserId } from '../../../../../lib/auth';
+import { auditContext } from '../../../../../lib/audit/context';
+import { recordEvent } from '../../../../../lib/audit/withAudit';
 import { calculateChitFundProfitUpToCurrentMonth } from '../../../../../lib/financialUtils';
 import * as XLSX from 'xlsx';
 
@@ -320,6 +322,17 @@ export async function GET(
     const today = new Date();
     const dateStr = today.toISOString().split('T')[0]; // YYYY-MM-DD format
     const filename = `${chitFundName}_${dateStr}.xlsx`;
+
+    // Audit: who exported what (ids and counts only, never row data). recordEvent never throws.
+    const ctx = await auditContext(request, 'export.chitfund');
+    await recordEvent(ctx, 'export.chitfund', {
+      format: 'xlsx',
+      count: 1,
+      chitFundId,
+      memberCount: chitFund.members.length,
+      contributionCount: chitFund.contributions.length,
+      auctionCount: chitFund.auctions.length,
+    });
 
     // Set response headers for file download
     return new NextResponse(excelBuffer, {

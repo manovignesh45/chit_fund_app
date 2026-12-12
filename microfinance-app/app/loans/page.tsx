@@ -144,8 +144,8 @@ function LoansList() {
 
   const selectedIds = React.useMemo(() => Array.from(selected).map(Number), [selected]);
 
-  const deleteLoan = async (loan: LoanRecord) => {
-    await loanWrites.remove(loan.id);
+  const deleteLoan = async (loan: LoanRecord, reason: string) => {
+    await loanWrites.remove(loan.id, reason);
     toast.success('Loan deleted', { description: borrowerName(loan) });
     void invalidateLoans(loan.borrowerId);
   };
@@ -155,9 +155,10 @@ function LoansList() {
     toast(ids.length === 1 ? 'Downloading the loan export' : `Downloading ${ids.length} loans`);
   };
 
-  const bulkDelete = async () => {
+  // One reason, asked once, sent with each delete.
+  const bulkDelete = async (reason = '') => {
     const ids = bulkIds ?? [];
-    const results = await Promise.allSettled(ids.map((id) => loanWrites.remove(id)));
+    const results = await Promise.allSettled(ids.map((id) => loanWrites.remove(id, reason)));
     const failures = results
       .map((result, i) => ({ result, id: ids[i] }))
       .filter((r): r is { result: PromiseRejectedResult; id: number } => r.result.status === 'rejected');
@@ -193,7 +194,8 @@ function LoansList() {
           confirm: {
             title: 'Delete this loan?',
             description: `${borrowerName(loan)} · ${formatDate(loan.disbursementDate)}. This action cannot be undone.`,
-            onConfirm: () => deleteLoan(loan),
+            requireReason: true,
+            onConfirm: (reason = '') => deleteLoan(loan, reason),
           },
         },
       ]}
@@ -594,6 +596,7 @@ function LoansList() {
         title={`Delete ${bulkIds?.length ?? 0} ${bulkIds?.length === 1 ? 'loan' : 'loans'}?`}
         description="This action cannot be undone. Loans that have repayments or recovery history cannot be deleted and are reported as failures."
         confirmLabel="Delete selected"
+        requireReason
         onConfirm={bulkDelete}
       />
     </div>

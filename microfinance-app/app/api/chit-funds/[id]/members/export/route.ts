@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '../../../../../../lib/prisma';
 import { getCurrentUserId } from '../../../../../../lib/auth';
+import { auditContext } from '../../../../../../lib/audit/context';
+import { recordEvent } from '../../../../../../lib/audit/withAudit';
 import * as XLSX from 'xlsx';
 
 // Use type assertion to handle TypeScript type checking
@@ -162,6 +164,15 @@ export async function POST(
     } else {
       filename = `${chitFundName}_Members_${dateStr}.xlsx`;
     }
+
+    // Audit: who exported what (ids and counts only, never row data). recordEvent never throws.
+    const ctx = await auditContext(request, 'export.chitfund-members');
+    await recordEvent(ctx, 'export.chitfund-members', {
+      format: 'xlsx',
+      count: members.length,
+      chitFundId,
+      memberIds: members.map((member: { id: number }) => member.id),
+    });
 
     // Set response headers for file download
     return new NextResponse(excelBuffer, {

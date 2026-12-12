@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { jwtVerify } from 'jose';
 import type { JWTPayload } from 'jose';
+import { clientIp } from './lib/clientIp';
 
 // List of paths that don't require authentication. Matched as whole path segments
 // (matchesPath), so '/api/user' does not also open '/api/users'.
@@ -23,23 +24,6 @@ const rateLimitMap = new Map<string, { count: number; resetTime: number }>();
 // own, stricter bucket, even when the caller has a valid session, so holding one session
 // cannot buy a higher rate for guessing someone else's password.
 const credentialActions = new Set(['login', 'partner-login', 'change-password', 'set-user-password']);
-
-// Client address for rate limiting. Next 15 has no request.ip, so this comes from headers.
-// Assumption: in production the app is only reachable through Dokploy's Traefik, which
-// (with its default forwardedHeaders settings) drops X-Forwarded-For / X-Real-Ip sent by an
-// untrusted client and then appends the address of the connection it accepted. A client can
-// still prepend fake entries if a trusted proxy passes them on, so only the RIGHT-MOST entry
-// (added by our own proxy) is used, never the first. If the app is ever exposed without
-// that proxy, or behind a CDN, these headers are client-controlled or name the CDN edge,
-// and the limits become per-header rather than per-client.
-function clientIp(request: NextRequest): string {
-  const forwarded = request.headers.get('x-forwarded-for');
-  if (forwarded) {
-    const entries = forwarded.split(',').map((s) => s.trim()).filter(Boolean);
-    if (entries.length) return entries[entries.length - 1];
-  }
-  return request.headers.get('x-real-ip')?.trim() || 'unknown';
-}
 
 // Drop expired windows once the map gets large. If it is still large (many distinct keys
 // inside one minute, e.g. spoofed X-Forwarded-For values), also drop the oldest entries so

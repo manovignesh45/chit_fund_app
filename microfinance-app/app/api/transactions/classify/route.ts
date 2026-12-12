@@ -3,6 +3,8 @@ import prisma from '../../../../lib/prisma';
 import { getCurrentUserId } from '../../../../lib/auth';
 import { MANUAL_TRANSACTION_TYPES, recordAmountDirection, validateRecordAmountCategory } from '../../../../lib/transactionValidation';
 import { categoryAllowsDirection, isRecordAmountCategory, suggestRecordAmountCategory } from '../../../../lib/recordAmountCategories';
+import { auditContext } from '../../../../lib/audit/context';
+import { withAudit } from '../../../../lib/audit/withAudit';
 
 /**
  * Categories of manual Record Amount entries (lib/recordAmountCategories.ts).
@@ -151,14 +153,16 @@ export async function PATCH(request: NextRequest) {
     }
 
     // Category only. The where clause repeats owner and type so nothing else can be touched.
-    await prisma.$transaction(
-      items.map((item) =>
-        prisma.transaction.updateMany({
+    // All or none, in one transaction attributed in the audit log.
+    const ctx = await auditContext(request, 'transaction.classify');
+    await withAudit(ctx, async (tx) => {
+      for (const item of items) {
+        await tx.transaction.updateMany({
           where: { id: item.id, createdById: currentUserId, type: RECORD_AMOUNT },
           data: { category: item.category as string },
-        })
-      )
-    );
+        });
+      }
+    });
 
     return NextResponse.json({ updated: items.map((i) => ({ id: i.id, category: i.category })) });
   } catch (error) {

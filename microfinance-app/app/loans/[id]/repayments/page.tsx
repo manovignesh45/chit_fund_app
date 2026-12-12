@@ -89,8 +89,8 @@ function Repayments() {
   // Unchanged from before: interest rate × rows on this page (labelled as such).
   const pageProfit = rows.reduce((sum) => sum + interestRate, 0);
 
-  const deleteRepayment = async (repayment: RepaymentRecord) => {
-    await loanWrites.deleteRepayment(id, repayment.id);
+  const deleteRepayment = async (repayment: RepaymentRecord, reason: string) => {
+    await loanWrites.deleteRepayment(id, repayment.id, reason);
     toast.success('Repayment deleted');
     await invalidateLoan(id, loan?.borrowerId);
   };
@@ -106,7 +106,8 @@ function Repayments() {
             confirm: {
               title: 'Delete this repayment?',
               description: 'This action cannot be undone. The loan balance, overdue figures and the cash ledger are recalculated.',
-              onConfirm: () => deleteRepayment(repayment),
+              requireReason: true,
+              onConfirm: (reason = '') => deleteRepayment(repayment, reason),
             },
           },
         ];

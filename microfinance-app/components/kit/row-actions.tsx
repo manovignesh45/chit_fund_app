@@ -23,7 +23,10 @@ export interface RowAction {
   destructive?: boolean;
   disabled?: boolean;
   /** Ask first: the action runs `confirm.onConfirm` after the ConfirmDialog. */
-  confirm?: Pick<ConfirmDialogProps, 'title' | 'description' | 'confirmLabel' | 'onConfirm'>;
+  confirm?: Pick<
+    ConfirmDialogProps,
+    'title' | 'description' | 'confirmLabel' | 'onConfirm' | 'requireReason' | 'reasonLabel' | 'reasonPlaceholder'
+  >;
   /** Draw a separator above this item. */
   separatorBefore?: boolean;
   /**
@@ -118,6 +121,9 @@ export function RowActions({ actions, label = 'Row actions', align = 'end', clas
           description={confirming.confirm.description}
           confirmLabel={confirming.confirm.confirmLabel}
           onConfirm={confirming.confirm.onConfirm}
+          requireReason={confirming.confirm.requireReason}
+          reasonLabel={confirming.confirm.reasonLabel}
+          reasonPlaceholder={confirming.confirm.reasonPlaceholder}
           tone={confirming.destructive === false ? 'default' : 'destructive'}
         />
       ) : null}

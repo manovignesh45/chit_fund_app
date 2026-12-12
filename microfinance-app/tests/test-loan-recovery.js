@@ -2,7 +2,7 @@
 // Integration mode exclusively targets the disposable local PostgreSQL instance below.
 process.env.TS_NODE_COMPILER_OPTIONS = JSON.stringify({ module: 'CommonJS', jsx: 'react-jsx' });
 const integration = process.argv.includes('--integration');
-if (integration) process.env.DATABASE_URL = `postgresql://${encodeURIComponent(require('node:os').userInfo().username)}@localhost:55439/chit_recovery?host=/tmp/chit-recovery-pg-socket`;
+if (integration) process.env.DATABASE_URL = `postgresql://${encodeURIComponent(require('node:os').userInfo().username)}@localhost:55439/${process.env.AUDIT_TEST_DB || 'chit_recovery'}?host=/tmp/chit-recovery-pg-socket`;
 require('ts-node/register/transpile-only');
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
@@ -162,7 +162,7 @@ if (integration) test('database workflow: tenant isolation, snapshots, cash, ret
     const ordinaryReceipt = await db.repayment.findFirst({ where: { loanId: routine.id } });
     assert.equal((await db.loan.findUnique({ where: { id: routine.id } })).remainingAmount, 8000);
     const remove = new Request(`http://localhost/api/loans/consolidated?action=delete-repayment&id=${routine.id}`, {
-      method: 'DELETE', body: JSON.stringify({ repaymentId: ordinaryReceipt.id }),
+      method: 'DELETE', headers: { 'x-audit-reason': 'Recorded by mistake' }, body: JSON.stringify({ repaymentId: ordinaryReceipt.id }),
     });
     assert.equal((await routes.loans.DELETE(remove)).status, 200);
     assert.equal((await db.loan.findUnique({ where: { id: routine.id } })).remainingAmount, 10000);
@@ -181,7 +181,7 @@ if (integration) test('database workflow: tenant isolation, snapshots, cash, ret
     assert.equal(afterInterestOnly.overdueAmount, 5000); assert.equal(afterInterestOnly.missedPayments, 2);
     const interestOnlyReceipt = await db.repayment.findFirst({ where: { loanId: interestOnly.id } });
     const removeInterestOnly = new Request(`http://localhost/api/loans/consolidated?action=delete-repayment&id=${interestOnly.id}`, {
-      method: 'DELETE', body: JSON.stringify({ repaymentId: interestOnlyReceipt.id }),
+      method: 'DELETE', headers: { 'x-audit-reason': 'Recorded by mistake' }, body: JSON.stringify({ repaymentId: interestOnlyReceipt.id }),
     });
     assert.equal((await routes.loans.DELETE(removeInterestOnly)).status, 200);
     const afterRemoval = await db.loan.findUnique({ where: { id: interestOnly.id } });

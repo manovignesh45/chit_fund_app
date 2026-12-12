@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '../../../../../lib/prisma';
 import { getCurrentUserId } from '../../../../../lib/auth';
+import { auditContext } from '../../../../../lib/audit/context';
+import { withAudit } from '../../../../../lib/audit/withAudit';
 
 type RouteParams = {
   params: Promise<{ id: string }>;
@@ -150,12 +152,13 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       );
     }
 
-    const booking = await prisma.auctionBooking.create({
+    const ctx = await auditContext(request, 'auction-booking.create');
+    const booking = await withAudit(ctx, (tx) => tx.auctionBooking.create({
       data: { chitFundId, month, memberId },
       include: {
         member: { include: { globalMember: true } },
       },
-    });
+    }));
 
     return NextResponse.json({
       id: booking.id,
@@ -198,7 +201,8 @@ export async function DELETE(request: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ error: 'Booking not found' }, { status: 404 });
     }
 
-    await prisma.auctionBooking.delete({ where: { id: bookingId } });
+    const ctx = await auditContext(request, 'auction-booking.delete');
+    await withAudit(ctx, (tx) => tx.auctionBooking.delete({ where: { id: bookingId } }));
 
     return NextResponse.json({ success: true });
   } catch (error) {
@@ -251,13 +255,14 @@ export async function PATCH(request: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ error: 'Booking not found' }, { status: 404 });
     }
 
-    const updated = await prisma.auctionBooking.update({
+    const ctx = await auditContext(request, 'auction-booking.update');
+    const updated = await withAudit(ctx, (tx) => tx.auctionBooking.update({
       where: { id: bookingId },
       data: { month },
       include: {
         member: { include: { globalMember: true } },
       },
-    });
+    }));
 
     return NextResponse.json({
       id: updated.id,

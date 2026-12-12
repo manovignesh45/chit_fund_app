@@ -14,9 +14,9 @@ follows the finger** (native-app feel), snapping to the next/previous tab on rel
 |------|----------------------|
 | Dashboard | overview → trends → collections → activities → events |
 | Transactions | summary → record-transactions |
-| Members detail | details → chit-funds → loans |
-| Chit Fund detail | overview → contributions → auctions |
-| Loan detail | loan-details → payment-schedule → record-payment |
+| Members detail | overview → dues → chit-funds → loans → timeline → history |
+| Chit Fund detail | overview → contributions → auctions → history |
+| Loan detail | details → schedule → payment → history |
 
 ---
 

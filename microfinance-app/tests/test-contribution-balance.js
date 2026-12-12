@@ -4,7 +4,7 @@
 // tests/test-loan-recovery.js uses). It never uses the application DATABASE_URL.
 process.env.TS_NODE_COMPILER_OPTIONS = JSON.stringify({ module: 'CommonJS', jsx: 'react-jsx' });
 const integration = process.argv.includes('--integration');
-if (integration) process.env.DATABASE_URL = `postgresql://${encodeURIComponent(require('node:os').userInfo().username)}@localhost:55439/chit_recovery?host=/tmp/chit-recovery-pg-socket`;
+if (integration) process.env.DATABASE_URL = `postgresql://${encodeURIComponent(require('node:os').userInfo().username)}@localhost:55439/${process.env.AUDIT_TEST_DB || 'chit_recovery'}?host=/tmp/chit-recovery-pg-socket`;
 require('ts-node/register/transpile-only');
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
@@ -80,7 +80,8 @@ if (integration) test('database workflow: part and full balance payments, ledger
     } finally { Module._load = originalLoad; }
 
     const call = (method, action, body) => route[method](new Request(`http://localhost/api/chit-funds/consolidated?action=${action}&id=${fund.id}`, {
-      method, headers: { 'Content-Type': 'application/json', 'x-active-partner': 'Me' }, body: JSON.stringify(body),
+      method, body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', 'x-active-partner': 'Me', ...(method === 'DELETE' ? { 'x-audit-reason': 'Balance test cleanup' } : {}) },
     }));
     const ledger = () => db.transaction.findMany({ where: { createdById: owner.id }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
     const row = (id) => db.contribution.findUnique({ where: { id } });

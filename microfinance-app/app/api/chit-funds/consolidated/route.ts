@@ -11,6 +11,9 @@ import { BalancePaymentError, planBalancePayment } from '../../../../lib/contrib
 import { parseListParams, type SortTarget } from '../../../../lib/list/server';
 import { buildMeta, MAX_PAGE_SIZE } from '../../../../lib/list/types';
 import { PublicError, errorResponse } from '../../../../lib/apiError';
+import { auditContext } from '../../../../lib/audit/context';
+import { requireDeleteReason } from '../../../../lib/audit/reason';
+import { setAuditContext, withAudit } from '../../../../lib/audit/withAudit';
 
 // Use ISR with a 5-minute revalidation period
 export const revalidate = 300; // 5 minutes
@@ -957,11 +960,16 @@ async function getContributions(request: NextRequest, id: number, memberId: numb
 // Handler for exporting a chit fund
 async function exportChitFund(request: NextRequest, id: number, currentUserId: number) {
   try {
-    // Forward the request to the existing export API
+    // Forward the request to the existing export API. That route records the 'export.chitfund'
+    // audit event (from the same auth cookie), so none is recorded here; the client's user agent
+    // and forwarding headers are passed on so the event describes the real client.
+    const forwarded: Record<string, string> = { cookie: request.headers.get('cookie') || '' };
+    for (const header of ['user-agent', 'x-forwarded-for', 'x-real-ip']) {
+      const value = request.headers.get(header);
+      if (value) forwarded[header] = value;
+    }
     const response = await fetch(`${request.nextUrl.origin}/api/chit-funds/${id}/export`, {
-      headers: {
-        cookie: request.headers.get('cookie') || '',
-      },
+      headers: forwarded,
     });
 
     if (!response.ok) {
@@ -1039,44 +1047,48 @@ async function createChitFund(request: NextRequest, currentUserId: number) {
     templateId = template.id;
   }
 
-  // Create the chit fund
-  const chitFund = await prisma.chitFund.create({
-    data: {
-      name: body.name,
-      totalAmount: parseFloat(body.totalAmount),
-      monthlyContribution: parseFloat(body.monthlyContribution),
-      firstMonthContribution: body.firstMonthContribution ? parseFloat(body.firstMonthContribution) : null,
-      duration: parseInt(body.duration),
-      membersCount: parseInt(body.membersCount),
-      status: body.status || 'Active',
-      startDate: new Date(body.startDate),
-      nextAuctionDate: body.nextAuctionDate ? new Date(body.nextAuctionDate) : null,
-      description: body.description || null,
-      chitFundType: body.chitFundType || 'Auction',
-      // Set the creator
-      createdById: currentUserId,
-      // Provenance link (nullable) — set only when instantiated from a template
-      templateId,
-    }
-  });
+  // Create the chit fund and its fixed amounts in one audited transaction.
+  const ctx = await auditContext(request, 'chitfund.create');
+  const chitFund = await withAudit(ctx, async (tx) => {
+    const created = await tx.chitFund.create({
+      data: {
+        name: body.name,
+        totalAmount: parseFloat(body.totalAmount),
+        monthlyContribution: parseFloat(body.monthlyContribution),
+        firstMonthContribution: body.firstMonthContribution ? parseFloat(body.firstMonthContribution) : null,
+        duration: parseInt(body.duration),
+        membersCount: parseInt(body.membersCount),
+        status: body.status || 'Active',
+        startDate: new Date(body.startDate),
+        nextAuctionDate: body.nextAuctionDate ? new Date(body.nextAuctionDate) : null,
+        description: body.description || null,
+        chitFundType: body.chitFundType || 'Auction',
+        // Set the creator
+        createdById: currentUserId,
+        // Provenance link (nullable) — set only when instantiated from a template
+        templateId,
+      }
+    });
 
-  // Create fixed amounts if chit fund type is Fixed
-  if (body.chitFundType === 'Fixed' && body.fixedAmounts) {
-    const duration = parseInt(body.duration);
-    const fixedAmountRecords = [];
+    // Create fixed amounts if chit fund type is Fixed
+    if (body.chitFundType === 'Fixed' && body.fixedAmounts) {
+      const duration = parseInt(body.duration);
+      const fixedAmountRecords = [];
 
-    for (let i = 1; i <= duration; i++) {
-      fixedAmountRecords.push({
-        chitFundId: chitFund.id,
-        month: i,
-        amount: parseFloat(body.fixedAmounts[i]),
+      for (let i = 1; i <= duration; i++) {
+        fixedAmountRecords.push({
+          chitFundId: created.id,
+          month: i,
+          amount: parseFloat(body.fixedAmounts[i]),
+        });
+      }
+
+      await tx.chitFundFixedAmount.createMany({
+        data: fixedAmountRecords,
       });
     }
-
-    await prisma.chitFundFixedAmount.createMany({
-      data: fixedAmountRecords,
-    });
-  }
+    return created;
+  });
 
   const actorUserId = (await getActorUserId(request)) ?? currentUserId;
   const actorName = await getActorName(actorUserId);
@@ -1150,7 +1162,8 @@ async function addMember(request: NextRequest, id: number, currentUserId: number
     }
 
     // Create the member
-    const member = await prisma.member.create({
+    const ctx = await auditContext(request, 'chitfund.member.add');
+    const member = await withAudit(ctx, (tx) => tx.member.create({
       data: {
         globalMemberId: globalMember.id,
         chitFundId: id,
@@ -1160,7 +1173,7 @@ async function addMember(request: NextRequest, id: number, currentUserId: number
       include: {
         globalMember: true,
       },
-    });
+    }));
 
     return NextResponse.json(member, { status: 201 });
   } else {
@@ -1177,29 +1190,33 @@ async function addMember(request: NextRequest, id: number, currentUserId: number
       }
     }
 
-    // First create a global member
-    const globalMember = await prisma.globalMember.create({
-      data: {
-        name: body.name,
-        contact: body.contact,
-        email: body.email || null,
-        address: body.address || null,
-        notes: body.notes || null,
-        createdById: currentUserId
-      },
-    });
+    // Create the global member and the chit fund member in one audited transaction.
+    const ctx = await auditContext(request, 'chitfund.member.add');
+    const member = await withAudit(ctx, async (tx) => {
+      // First create a global member
+      const globalMember = await tx.globalMember.create({
+        data: {
+          name: body.name,
+          contact: body.contact,
+          email: body.email || null,
+          address: body.address || null,
+          notes: body.notes || null,
+          createdById: currentUserId
+        },
+      });
 
-    // Then create the chit fund member
-    const member = await prisma.member.create({
-      data: {
-        globalMemberId: globalMember.id,
-        chitFundId: id,
-        joinDate: new Date(),
-        contribution: body.contribution || chitFund.monthlyContribution,
-      },
-      include: {
-        globalMember: true,
-      },
+      // Then create the chit fund member
+      return tx.member.create({
+        data: {
+          globalMemberId: globalMember.id,
+          chitFundId: id,
+          joinDate: new Date(),
+          contribution: body.contribution || chitFund.monthlyContribution,
+        },
+        include: {
+          globalMember: true,
+        },
+      });
     });
 
     return NextResponse.json(member, { status: 201 });
@@ -1274,8 +1291,9 @@ async function addContribution(request: NextRequest, id: number, currentUserId: 
     );
 
     // --- REFACTORED CONTRIBUTION CREATION (PLAN B) ---
-    // Create the Transaction first and nest the Contribution inside it.
-    const createdTransaction = await prisma.transaction.create({
+    // Create the Transaction first and nest the Contribution inside it (one audited transaction).
+    const ctx = await auditContext(request, 'contribution.create');
+    const createdTransaction = await withAudit(ctx, (tx) => tx.transaction.create({
       data: {
         type: TRANSACTION_TYPES_CONFIG.CHIT_CONTRIBUTION,
         amount: paidAmount,
@@ -1315,7 +1333,7 @@ async function addContribution(request: NextRequest, id: number, currentUserId: 
           },
         },
       },
-    });
+    }));
 
     const actorUserId = (await getActorUserId(request)) ?? currentUserId;
     const actorName = await getActorName(actorUserId);
@@ -1372,11 +1390,13 @@ async function payContributionBalance(request: NextRequest, id: number, currentU
     });
     if (!target) throw new BalancePaymentError('Contribution not found in this chit fund', 404);
     const memberName = target.member.globalMember.name;
+    const ctx = await auditContext(request, 'contribution.balance-payment');
 
     const amountPaid = await prisma.$transaction(async (tx) => {
       // Same lock the loan repayment writers take, so running balances are read and written in order
       // and two payments against one balance cannot both pass the check below.
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('partner-balance'), ${currentUserId}::integer)`;
+      await setAuditContext(tx, ctx);
 
       // Re-read the amounts under the lock: this is the check that stops a balance being paid twice.
       const existing = await tx.contribution.findFirst({
@@ -1524,7 +1544,9 @@ async function addAuction(request: NextRequest, id: number, currentUserId: numbe
     );
 
     // Use a transaction to ensure both auction creation and chit fund update are atomic
+    const ctx = await auditContext(request, 'auction.create');
     const [auction] = await prisma.$transaction(async (tx) => {
+      await setAuditContext(tx, ctx);
       // 1. Create the Transaction and nest the Auction inside it.
       const createdTransaction = await tx.transaction.create({
         data: {
@@ -1624,52 +1646,56 @@ async function updateChitFund(request: NextRequest, id: number, currentUserId: n
     );
   }
 
-  // Update the chit fund
-  const updatedChitFund = await prisma.chitFund.update({
-    where: { id },
-    data: {
-      ...(body.name && { name: body.name }),
-      ...(body.totalAmount && { totalAmount: parseFloat(body.totalAmount) }),
-      ...(body.monthlyContribution && { monthlyContribution: parseFloat(body.monthlyContribution) }),
-      ...(body.firstMonthContribution !== undefined && { firstMonthContribution: body.firstMonthContribution ? parseFloat(body.firstMonthContribution) : null }),
-      ...(body.duration && { duration: parseInt(body.duration) }),
-      ...(body.membersCount && { membersCount: parseInt(body.membersCount) }),
-      ...(body.status && { status: body.status }),
-      ...(body.startDate && { startDate: new Date(body.startDate) }),
-      ...(body.nextAuctionDate && { nextAuctionDate: new Date(body.nextAuctionDate) }),
-      ...(body.description !== undefined && { description: body.description }),
-      ...(body.currentMonth && { currentMonth: parseInt(body.currentMonth) }),
-      ...(body.chitFundType && { chitFundType: body.chitFundType }),
-    },
-  });
-
-  // Handle fixed amounts updates if chit fund type is Fixed
-  if (body.chitFundType === 'Fixed' && body.fixedAmounts) {
-    // First, delete existing fixed amounts for this chit fund
-    await prisma.chitFundFixedAmount.deleteMany({
-      where: { chitFundId: id },
+  // Update the chit fund (and replace its fixed amounts) in one audited transaction.
+  const ctx = await auditContext(request, 'chitfund.update');
+  const updatedChitFund = await withAudit(ctx, async (tx) => {
+    const updated = await tx.chitFund.update({
+      where: { id },
+      data: {
+        ...(body.name && { name: body.name }),
+        ...(body.totalAmount && { totalAmount: parseFloat(body.totalAmount) }),
+        ...(body.monthlyContribution && { monthlyContribution: parseFloat(body.monthlyContribution) }),
+        ...(body.firstMonthContribution !== undefined && { firstMonthContribution: body.firstMonthContribution ? parseFloat(body.firstMonthContribution) : null }),
+        ...(body.duration && { duration: parseInt(body.duration) }),
+        ...(body.membersCount && { membersCount: parseInt(body.membersCount) }),
+        ...(body.status && { status: body.status }),
+        ...(body.startDate && { startDate: new Date(body.startDate) }),
+        ...(body.nextAuctionDate && { nextAuctionDate: new Date(body.nextAuctionDate) }),
+        ...(body.description !== undefined && { description: body.description }),
+        ...(body.currentMonth && { currentMonth: parseInt(body.currentMonth) }),
+        ...(body.chitFundType && { chitFundType: body.chitFundType }),
+      },
     });
 
-    // Then, create new fixed amounts
-    const duration = parseInt(body.duration) || updatedChitFund.duration;
-    const fixedAmountRecords = [];
+    // Handle fixed amounts updates if chit fund type is Fixed
+    if (body.chitFundType === 'Fixed' && body.fixedAmounts) {
+      // First, delete existing fixed amounts for this chit fund
+      await tx.chitFundFixedAmount.deleteMany({
+        where: { chitFundId: id },
+      });
 
-    for (let i = 1; i <= duration; i++) {
-      if (body.fixedAmounts[i]) {
-        fixedAmountRecords.push({
-          chitFundId: id,
-          month: i,
-          amount: parseFloat(body.fixedAmounts[i]),
+      // Then, create new fixed amounts
+      const duration = parseInt(body.duration) || updated.duration;
+      const fixedAmountRecords = [];
+
+      for (let i = 1; i <= duration; i++) {
+        if (body.fixedAmounts[i]) {
+          fixedAmountRecords.push({
+            chitFundId: id,
+            month: i,
+            amount: parseFloat(body.fixedAmounts[i]),
+          });
+        }
+      }
+
+      if (fixedAmountRecords.length > 0) {
+        await tx.chitFundFixedAmount.createMany({
+          data: fixedAmountRecords,
         });
       }
     }
-
-    if (fixedAmountRecords.length > 0) {
-      await prisma.chitFundFixedAmount.createMany({
-        data: fixedAmountRecords,
-      });
-    }
-  }
+    return updated;
+  });
 
   return NextResponse.json(updatedChitFund);
 }
@@ -1714,7 +1740,8 @@ async function updateMember(request: NextRequest, id: number, memberId: number, 
   }
 
   // Update the member
-  const updatedMember = await prisma.member.update({
+  const ctx = await auditContext(request, 'chitfund.member.update');
+  const updatedMember = await withAudit(ctx, (tx) => tx.member.update({
     where: { id: memberId },
     data: {
       ...(body.contribution && { contribution: parseFloat(body.contribution) }),
@@ -1723,7 +1750,7 @@ async function updateMember(request: NextRequest, id: number, memberId: number, 
     include: {
       globalMember: true,
     },
-  });
+  }));
 
   return NextResponse.json(updatedMember);
 }
@@ -1776,7 +1803,8 @@ async function updateContribution(request: NextRequest, id: number, currentUserI
   }
 
   // Update the contribution
-  const updatedContribution = await prisma.contribution.update({
+  const ctx = await auditContext(request, 'contribution.update');
+  const updatedContribution = await withAudit(ctx, (tx) => tx.contribution.update({
     where: { id: parseInt(body.contributionId) },
     data: {
       ...(body.amount && { amount: parseFloat(body.amount) }),
@@ -1788,7 +1816,7 @@ async function updateContribution(request: NextRequest, id: number, currentUserI
       // If marking as paid, set balance to 0
       ...(body.balancePaymentStatus === 'Paid' && { balance: 0 }),
     },
-  });
+  }));
 
   return NextResponse.json(updatedContribution);
 }
@@ -1859,33 +1887,37 @@ async function updateAuction(request: NextRequest, id: number, currentUserId: nu
     }
   }
 
-  // Update the auction
-  const updatedAuction = await prisma.auction.update({
-    where: { id: parseInt(body.auctionId) },
-    data: {
-      ...(body.winnerId && { winnerId: parseInt(body.winnerId) }),
-      ...(body.amount && { amount: parseFloat(body.amount) }),
-      ...(body.date && { date: new Date(body.date) }),
-      ...(body.notes !== undefined && { notes: body.notes }),
-    },
-    include: {
-      winner: {
-        include: {
-          globalMember: true,
+  // Update the auction (and the fund's next auction date) in one audited transaction.
+  const ctx = await auditContext(request, 'auction.update');
+  const updatedAuction = await withAudit(ctx, async (tx) => {
+    const updated = await tx.auction.update({
+      where: { id: parseInt(body.auctionId) },
+      data: {
+        ...(body.winnerId && { winnerId: parseInt(body.winnerId) }),
+        ...(body.amount && { amount: parseFloat(body.amount) }),
+        ...(body.date && { date: new Date(body.date) }),
+        ...(body.notes !== undefined && { notes: body.notes }),
+      },
+      include: {
+        winner: {
+          include: {
+            globalMember: true,
+          },
         },
       },
-    },
-  });
-
-  // If next auction date is provided, update the chit fund
-  if (body.nextAuctionDate) {
-    await prisma.chitFund.update({
-      where: { id },
-      data: {
-        nextAuctionDate: new Date(body.nextAuctionDate),
-      },
     });
-  }
+
+    // If next auction date is provided, update the chit fund
+    if (body.nextAuctionDate) {
+      await tx.chitFund.update({
+        where: { id },
+        data: {
+          nextAuctionDate: new Date(body.nextAuctionDate),
+        },
+      });
+    }
+    return updated;
+  });
 
   return NextResponse.json(updatedAuction);
 }
@@ -1933,33 +1965,37 @@ async function deleteChitFund(request: NextRequest, id: number, currentUserId: n
     return NextResponse.json({ error: 'You do not have permission to delete this chit fund' }, { status: 403 });
   }
 
-  // Deletion order matters due to foreign key constraints!
-  await prisma.$transaction([
+  // Deletion order matters due to foreign key constraints! One audited transaction, so every
+  // cascaded row is logged with its full old values under the same txId.
+  const ctx = await auditContext(request, 'chitfund.delete');
+  const missingReason = requireDeleteReason(ctx);
+  if (missingReason) return missingReason;
+  await withAudit(ctx, async (tx) => {
     // First, delete all contributions tied to the chit fund
-    prisma.contribution.deleteMany({
+    await tx.contribution.deleteMany({
       where: { chitFundId: id },
-    }),
+    });
 
     // Then, delete auctions if they exist
-    prisma.auction.deleteMany({
+    await tx.auction.deleteMany({
       where: { chitFundId: id },
-    }),
+    });
 
     // Then, delete members
-    prisma.member.deleteMany({
+    await tx.member.deleteMany({
       where: { chitFundId: id },
-    }),
+    });
 
     // Delete fixed amounts if they exist (for Fixed type chit funds)
-    prisma.chitFundFixedAmount.deleteMany({
+    await tx.chitFundFixedAmount.deleteMany({
       where: { chitFundId: id },
-    }),
+    });
 
     // Finally, delete the chit fund
-    prisma.chitFund.delete({
+    await tx.chitFund.delete({
       where: { id },
-    }),
-  ]);
+    });
+  });
 
   return NextResponse.json({ success: true });
 }
@@ -2028,9 +2064,12 @@ async function deleteMember(request: NextRequest, id: number, memberId: number, 
   }
 
   // Delete the member
-  await prisma.member.delete({
+  const ctx = await auditContext(request, 'chitfund.member.delete');
+  const missingReason = requireDeleteReason(ctx);
+  if (missingReason) return missingReason;
+  await withAudit(ctx, (tx) => tx.member.delete({
     where: { id: memberId },
-  });
+  }));
 
   return NextResponse.json({ success: true });
 }
@@ -2079,9 +2118,12 @@ async function removeMemberFromChitFund(request: NextRequest, id: number, member
   }
 
   // Delete the member from the chit fund
-  await prisma.member.delete({
+  const ctx = await auditContext(request, 'chitfund.member.remove');
+  const missingReason = requireDeleteReason(ctx);
+  if (missingReason) return missingReason;
+  await withAudit(ctx, (tx) => tx.member.delete({
     where: { id: memberId },
-  });
+  }));
 
   return NextResponse.json({ success: true });
 }
@@ -2105,8 +2147,12 @@ async function deleteContribution(request: NextRequest, id: number, currentUserI
   try {
     // Set inside the transaction callback once ledger entries have been removed; read after it commits.
     const afterCommit: { recalculateFrom: { date: Date; id: number } | null } = { recalculateFrom: null };
+    const ctx = await auditContext(request, 'contribution.delete');
+    const missingReason = requireDeleteReason(ctx);
+    if (missingReason) return missingReason;
 
     await prisma.$transaction(async (tx) => {
+      await setAuditContext(tx, ctx);
       // 1. Fetch the contribution to get its transactionId
       const contribution = await tx.contribution.findUnique({
         where: { id: parseInt(contributionId) },
@@ -2189,7 +2235,14 @@ async function deleteAuction(request: NextRequest, id: number, currentUserId: nu
   }
 
   try {
+    // Set inside the transaction callback once the ledger entry has been removed; read after it commits.
+    const afterCommit: { recalculateFrom: { date: Date; id: number } | null } = { recalculateFrom: null };
+    const ctx = await auditContext(request, 'auction.delete');
+    const missingReason = requireDeleteReason(ctx);
+    if (missingReason) return missingReason;
+
     await prisma.$transaction(async (tx) => {
+      await setAuditContext(tx, ctx);
       // 1. Fetch the auction to get its transactionId
       const auction = await tx.auction.findUnique({
         where: { id: parseInt(auctionId) },
@@ -2208,9 +2261,6 @@ async function deleteAuction(request: NextRequest, id: number, currentUserId: nu
         throw new PublicError('Auction not found or does not belong to this chit fund', 404);
       }
 
-      const deletedTransactionDate = auction.transaction?.date || new Date();
-      const deletedTransactionId = auction.transaction?.id || 0;
-
       // 2. Delete the associated transaction if it exists
       if (auction.transactionId) {
         await tx.transaction.delete({
@@ -2223,15 +2273,23 @@ async function deleteAuction(request: NextRequest, id: number, currentUserId: nu
         where: { id: parseInt(auctionId) },
       });
 
-      // 4. Recalculate balances for all subsequent transactions
+      // 4. Note where running balances have to be recalculated from: the ledger entry removed.
       if (auction.transaction) {
-        await recalculateBalancesAfterDeletion(
-          currentUserId,
-          deletedTransactionDate,
-          deletedTransactionId
-        );
+        afterCommit.recalculateFrom = { date: auction.transaction.date, id: auction.transaction.id };
       }
-    });
+    }, BALANCE_WRITE_TRANSACTION);
+
+    // 5. Recalculate balances for all subsequent transactions, once the deletion has committed.
+    // The recalculation writes through the shared client, outside this transaction. Running it
+    // before the commit meant a slow run could time the transaction out and undo the deletion
+    // while leaving the recalculated balances in place.
+    if (afterCommit.recalculateFrom) {
+      await recalculateBalancesAfterDeletion(
+        currentUserId,
+        afterCommit.recalculateFrom.date,
+        afterCommit.recalculateFrom.id
+      );
+    }
 
     return NextResponse.json({ success: true });
   } catch (error) {
