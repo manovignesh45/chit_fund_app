@@ -19,6 +19,20 @@ A correction is always a new entry:
 New entries are appended (entry order = `createdAt`, `id`), so the stored running balances never need a replay.
 "Recalculate balances" (Admin) stays as a repair tool; it only rewrites `partnerBalance` / `totalBalance`.
 
+**Writers run at READ COMMITTED.** Every ledger write takes the per-owner partner-balance lock
+(`lib/ledger/lock.ts`) and reads the latest balances after it. Only READ COMMITTED lets those reads see what
+the previous lock holder committed: a `SERIALIZABLE` / `REPEATABLE READ` snapshot is taken at the first
+statement (the lock, before the wait), so the new entry would be built on a stale latest row and every later
+running balance would carry the error. `lib/ledger` refuses to append outside READ COMMITTED.
+
+**Older document charges.** A loan's `DOCUMENT_CHARGE` entry written before the ledger links has no `loanId`.
+The app (`findUnlinkedDocumentCharge` in `lib/ledger/edits.ts`) and the migration backfill find it by the
+disbursement link rule: same owner, same date, credited to the disbursing partner, created 0 to 10 s after
+the disbursement entry; first with the amount equal to the loan's document charge, then without the amount
+(the record's charge may have been edited before this rule), and only when exactly one entry fits and no
+other loan claims it. A money edit that cannot tell the entry apart is refused with a 409; a loan delete goes
+ahead and returns a warning the loans pages show.
+
 ## What the database enforces
 
 Trigger function `ledger_transaction_guard()` (triggers `ledger_transaction_append_only`,
@@ -29,13 +43,17 @@ Trigger function `ledger_transaction_guard()` (triggers `ledger_transaction_appe
 | `DELETE` | refused |
 | `TRUNCATE` (also reached by `TRUNCATE "Loan" CASCADE`, `"User" CASCADE`, ...) | refused |
 | `UPDATE` of `amount`, `type`, `date`, `createdById`, `createdAt`, `reversesId`, `entryKind`, `from_partner`, `to_partner` | refused |
-| `UPDATE` of `from_partner_id` / `to_partner_id` to another partner | refused |
-| `UPDATE` of `from_partner_id` / `to_partner_id` to `NULL` (the FK action when a partner is deleted) | allowed |
+| `UPDATE` of `from_partner_id` / `to_partner_id` to another partner or to `NULL` | refused |
 | `UPDATE` of `partnerBalance`, `totalBalance`, `note`, `category`, `entered_by`, `action_performer`, `loanId`, `contributionId`, `auctionId`, `balanceContributionId`, `updatedAt` | allowed |
 | `INSERT` | allowed |
 
 The partner name snapshots (`from_partner`, `to_partner`) are protected too: no code path rewrites them (a
 partner rename leaves old entries as they were), and partner filters match on them.
+
+**A partner with ledger entries cannot be deleted.** The foreign keys would set the partner ids of its
+entries to `NULL` (`ON DELETE SET NULL`), which the guard refuses, so the delete fails. The partner delete
+route (`app/api/partners/[id]`) refuses first with a 409 (it counts the entries by partner id and by name).
+Mark such a partner inactive instead.
 
 An update that writes a protected column with its **current** value is not a change and passes. Refusals raise
 `Ledger is append-only: ...` (SQLSTATE `P0001`) with a hint, so a missed code path fails loudly instead of

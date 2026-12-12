@@ -372,6 +372,16 @@ if (integration) test('database: append, reverse, adjust, audit and backfill', a
       const c5a = await raw({ type: 'DOCUMENT_CHARGE', amount: 100, date: day, to_partner_id: B.id, createdAt: at(180_001) });
       const c5b = await raw({ type: 'DOCUMENT_CHARGE', amount: 100, date: day, to_partner_id: A.id, createdAt: at(190_001) });
       const c5c = await raw({ type: 'DOCUMENT_CHARGE', amount: 100, date: new Date('2026-09-02'), to_partner_id: A.id, createdAt: at(180_002) });
+      // 4b. The record's charge edited before the ledger rule (entry 500, record 800): the second,
+      //     amount-free pass links a unique window pair; two loans sharing one window do not.
+      const d6 = await raw({ type: 'LOAN_DISBURSEMENT', amount: 30000, date: day, from_partner_id: A.id, createdAt: at(240_000) });
+      const l6 = await db.loan.create({ data: loanData(owner.id, borrower.id, { amount: 30000, documentCharge: 800, transactionId: d6.id }) });
+      const c6 = await raw({ type: 'DOCUMENT_CHARGE', amount: 500, date: day, to_partner_id: A.id, createdAt: at(240_003) });
+      const d7 = await raw({ type: 'LOAN_DISBURSEMENT', amount: 30000, date: day, from_partner_id: B.id, createdAt: at(300_000) });
+      const d8 = await raw({ type: 'LOAN_DISBURSEMENT', amount: 30000, date: day, from_partner_id: B.id, createdAt: at(300_004) });
+      const l7 = await db.loan.create({ data: loanData(owner.id, borrower.id, { amount: 30000, documentCharge: 900, transactionId: d7.id }) });
+      const l8 = await db.loan.create({ data: loanData(owner.id, borrower.id, { amount: 30000, documentCharge: 0, transactionId: d8.id }) });
+      const c7 = await raw({ type: 'DOCUMENT_CHARGE', amount: 600, date: day, to_partner_id: B.id, createdAt: at(300_005) });
       // 5. Contribution (1:1 and a balance payment) and auction payout.
       const fund = await db.chitFund.create({ data: { name: `Fund ${tag}`, totalAmount: 100000, monthlyContribution: 5000, duration: 20, membersCount: 20, startDate: day, createdById: owner.id } });
       const member = await db.member.create({ data: { globalMemberId: borrower.id, chitFundId: fund.id, contribution: 5000 } });
@@ -407,6 +417,9 @@ if (integration) test('database: append, reverse, adjust, audit and backfill', a
       assert.equal((await link(c4b.id)).loanId, null);
       assert.equal((await link(d5.id)).loanId, l5.id);
       for (const c of [c5a, c5b, c5c]) assert.equal((await link(c.id)).loanId, null, 'wrong partner / outside 10 s / other date');
+      assert.equal((await link(c6.id)).loanId, l6.id, 'differing amount, unique window pair: linked by the amount-free pass');
+      assert.equal((await link(c7.id)).loanId, null, 'differing amount in two loans\' windows: stays unlinked');
+      assert.deepEqual([(await link(d7.id)).loanId, (await link(d8.id)).loanId], [l7.id, l8.id]);
       assert.equal((await link(ct.id)).contributionId, contribution.id, 'contribution from Contribution.transactionId');
       assert.equal((await link(bt.id)).contributionId, contribution.id, 'balance payment from balanceContributionId');
       assert.equal((await link(at1.id)).auctionId, auction.id, 'auction payout from Auction.transactionId');

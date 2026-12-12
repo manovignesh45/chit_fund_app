@@ -147,7 +147,7 @@ function LoansList() {
   const deleteLoan = async (loan: LoanRecord, reason: string) => {
     const result = await loanWrites.remove(loan.id, reason);
     toast.success('Loan deleted', { description: borrowerName(loan) });
-    if (result?.documentChargeWarning) toast.warning('Document charge entry kept', { description: result.documentChargeWarning, duration: Infinity });
+    if (result?.documentChargeWarning) toast.warning('Check the document charge entry', { description: result.documentChargeWarning, duration: Infinity });
     void invalidateLoans(loan.borrowerId);
   };
 

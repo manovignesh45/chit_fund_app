@@ -12,7 +12,7 @@ import { notifyOtherAdmins, getActorName } from '../../../../lib/notifications';
 import { BalancePaymentError, planBalancePayment } from '../../../../lib/contributionBalance';
 import { parseListParams, type SortTarget } from '../../../../lib/list/server';
 import { buildMeta, MAX_PAGE_SIZE } from '../../../../lib/list/types';
-import { PublicError, errorResponse } from '../../../../lib/apiError';
+import { PublicError, assertNotStale, errorResponse, staleRecordError } from '../../../../lib/apiError';
 import { auditContext } from '../../../../lib/audit/context';
 import { requireDeleteReason, requireEditReason } from '../../../../lib/audit/reason';
 import { correctRecordLedger, sameMoney, utcDay } from '../../../../lib/ledger/edits';
@@ -1791,6 +1791,13 @@ async function updateContribution(request: NextRequest, id: number, currentUserI
 
   try {
     const result = await withAudit(ctx, async (tx) => {
+      // Optimistic concurrency: the edit (and the balance worked out above) is based on the row read
+      // at the start of the request. Re-checked under the partner-balance lock, which a balance
+      // payment also holds, so a payment committed in between is never silently overwritten (409).
+      // The client may also send the updatedAt it showed (expectedUpdatedAt).
+      await lockPartnerBalances(tx, currentUserId);
+      const current = await tx.contribution.findUnique({ where: { id: contribution.id }, select: { updatedAt: true } });
+      assertNotStale(contribution.updatedAt, current?.updatedAt, body.expectedUpdatedAt);
       let ledger: { entries: { id: number }[]; transactionId: number | null } = { entries: [], transactionId: null };
       if (moneyFields.length) {
         const enteredBy = await resolveEnteredBy(tx, currentUserId, request.headers.get('x-active-partner'));
@@ -1806,7 +1813,7 @@ async function updateContribution(request: NextRequest, id: number, currentUserI
         }, ctx.reason!.trim(), enteredBy);
       }
       const updated = await tx.contribution.update({
-        where: { id: contribution.id },
+        where: { id: contribution.id, updatedAt: contribution.updatedAt },
         data: {
           ...(newAmount !== undefined && { amount: newAmount }),
           ...(newPaidDate && { paidDate: newPaidDate }),
@@ -1824,7 +1831,7 @@ async function updateContribution(request: NextRequest, id: number, currentUserI
     });
     return NextResponse.json({ ...result.updated, ledgerEntryIds: result.ledgerEntryIds });
   } catch (error) {
-    return errorResponse(toPublicLedgerError(error), 'Update contribution', 'Failed to update contribution');
+    return errorResponse(staleRecordError(toPublicLedgerError(error)), 'Update contribution', 'Failed to update contribution');
   }
 }
 
@@ -1920,6 +1927,11 @@ async function updateAuction(request: NextRequest, id: number, currentUserId: nu
   }
   try {
     const result = await withAudit(ctx, async (tx) => {
+      // Optimistic concurrency, as in updateContribution: based on the row read at the start,
+      // re-checked under the partner-balance lock (409 when it changed; expectedUpdatedAt optional).
+      await lockPartnerBalances(tx, currentUserId);
+      const current = await tx.auction.findUnique({ where: { id: auction.id }, select: { updatedAt: true } });
+      assertNotStale(auction.updatedAt, current?.updatedAt, body.expectedUpdatedAt);
       let ledger: { entries: { id: number }[]; transactionId: number | null } = { entries: [], transactionId: null };
       if (moneyFields.length) {
         const enteredBy = await resolveEnteredBy(tx, currentUserId, request.headers.get('x-active-partner'));
@@ -1935,7 +1947,7 @@ async function updateAuction(request: NextRequest, id: number, currentUserId: nu
         }, ctx.reason!.trim(), enteredBy);
       }
       const updated = await tx.auction.update({
-        where: { id: auction.id },
+        where: { id: auction.id, updatedAt: auction.updatedAt },
         data: {
           ...(body.winnerId && { winnerId: parseInt(body.winnerId) }),
           ...(newAmount !== undefined && { amount: newAmount }),
@@ -1965,7 +1977,7 @@ async function updateAuction(request: NextRequest, id: number, currentUserId: nu
     });
     return NextResponse.json({ ...result.updated, ledgerEntryIds: result.ledgerEntryIds });
   } catch (error) {
-    return errorResponse(toPublicLedgerError(error), 'Update auction', 'Failed to update auction');
+    return errorResponse(staleRecordError(toPublicLedgerError(error)), 'Update auction', 'Failed to update auction');
   }
 }
 

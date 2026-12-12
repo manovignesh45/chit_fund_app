@@ -177,8 +177,13 @@ export async function changeLoanRecovery(db: any, context: {
         const updated = await tx.loan.update({ where: { id: loanId }, data: changes });
         const event = await tx.loanRecoveryEvent.create({ data: { loanId, actorId, action: body.action, reason, details: { ...details, requestSignature }, requestId: body.requestId } });
         return { loan: updated, event };
-      }, { isolationLevel: 'Serializable', timeout: 15000 });
+        // READ COMMITTED (the default), on purpose: the partner-balance lock serialises the ledger
+        // writers and each statement after it sees the previous holder's commit. A SERIALIZABLE
+        // snapshot would be taken at the lock statement, before the wait, and the receipt's running
+        // balances would be built on a stale latest row.
+      }, { timeout: 15000 });
     } catch (error: any) {
+      // P2002: the same requestId committed by a concurrent request; the retry returns that event.
       if ((error.code === 'P2034' || error.code === 'P2002') && attempt < 2) continue;
       // The recovery route answers RecoveryError with its message; ledger refusals become one.
       const mapped = toPublicLedgerError(error);

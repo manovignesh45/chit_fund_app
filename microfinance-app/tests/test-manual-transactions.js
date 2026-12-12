@@ -284,6 +284,11 @@ let lockDatabase;
     "../../../lib/ledger/lock": load("lib/ledger/lock.ts"),
     // Pure read-side helpers (signed amounts in the email export's summary, hide-reversed filter).
     "../../../lib/ledgerEntries": load("lib/ledgerEntries.ts"),
+    // The generic (non-manual) POST path appends through lib/ledger; covered against PostgreSQL by
+    // tests/test-ledger-review-fixes.js, not exercised here.
+    "../../../lib/ledger": { appendEntry: async () => { throw new Error("generic POST path is not exercised by this test"); } },
+    "../../../lib/ledger/deletes": { toPublicLedgerError: (error) => error },
+    "../../../lib/apiError": load("lib/apiError.ts", { "next/server": { NextResponse: { json: (body, o) => ({ body, status: o?.status ?? 200 }) } } }),
   }, { URL, Date });
   const today = new Date().toISOString().slice(0, 10);
   const post = (body) =>

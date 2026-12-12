@@ -214,7 +214,7 @@ function LoanDetail() {
   const deleteLoan = async (reason = '') => {
     const result = await loanWrites.remove(loan.id, reason);
     toast.success('Loan deleted', { description: loan.borrower?.name });
-    if (result?.documentChargeWarning) toast.warning('Document charge entry kept', { description: result.documentChargeWarning, duration: Infinity });
+    if (result?.documentChargeWarning) toast.warning('Check the document charge entry', { description: result.documentChargeWarning, duration: Infinity });
     void invalidateLoans(loan.borrowerId);
     router.push('/loans');
   };

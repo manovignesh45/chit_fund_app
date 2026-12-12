@@ -15,6 +15,9 @@ import { buildMeta, MAX_PAGE_SIZE } from '../../../lib/list/types';
 import { auditContext, type AuditContext } from '../../../lib/audit/context';
 import { recordEvent, setAuditContext, withAudit } from '../../../lib/audit/withAudit';
 import { lockPartnerBalances } from '../../../lib/ledger/lock';
+import { appendEntry } from '../../../lib/ledger';
+import { toPublicLedgerError } from '../../../lib/ledger/deletes';
+import { errorResponse } from '../../../lib/apiError';
 import { entryKindLabel, parseHideReversed, summaryAmount } from '../../../lib/ledgerEntries';
 
 /** Sort keys accepted by the list (list contract); anything else keeps the legacy order. */
@@ -348,6 +351,9 @@ async function handleManualTransaction(
   }, { status: 201 });
 }
 
+/** Entry types the generic POST still accepts (besides the manual transfer / Record amount). */
+const GENERIC_ENTRY_TYPES: readonly unknown[] = ['collection', 'expense', 'balance_adjustment'];
+
 // POST /api/transactions
 export async function POST(request: NextRequest) {
   try {
@@ -396,24 +402,37 @@ export async function POST(request: NextRequest) {
       return await handleManualTransaction(currentUserId, actorUserId, activePartner, body, await auditContext(request, manualAction));
     }
 
+    // Other entry types: only the simple ones below (no screen sends them any more: the
+    // Transactions page posts a partner transfer or a Record amount, above). Each is appended by
+    // lib/ledger under the partner-balance lock, in one audited transaction.
+    if (!GENERIC_ENTRY_TYPES.includes(type)) {
+      return NextResponse.json(
+        { error: `Unsupported transaction type "${String(type)}". Record a partner transfer or a Record amount entry instead.` },
+        { status: 400 }
+      );
+    }
+    const parsedAmount = typeof amount === 'number' ? amount : parseFloat(String(amount ?? ''));
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      return NextResponse.json({ error: 'Please enter an amount greater than zero.' }, { status: 400 });
+    }
+    const transactionDate = date ? new Date(date) : new Date();
+    if (Number.isNaN(transactionDate.getTime())) {
+      return NextResponse.json({ error: 'Please enter a valid date.' }, { status: 400 });
+    }
+
     let fromPartnerId: number | null = null;
     let toPartnerId: number | null = null;
-    let actionPerformerId: number | null = null;
 
     // Determine the 'from' and 'to' based on the transaction type
     switch (type) {
       case 'collection':
         // Money collected by the active partner from an external source.
-        fromPartnerId = null;
         toPartnerId = activePartner.id;
-        actionPerformerId = activePartner.id;
         break;
-      
+
       case 'expense':
         // Money spent by the active partner on an external expense.
         fromPartnerId = activePartner.id;
-        toPartnerId = null;
-        actionPerformerId = activePartner.id;
         break;
 
       case 'balance_adjustment':
@@ -422,142 +441,54 @@ export async function POST(request: NextRequest) {
         if (!to_partner_id) {
           return NextResponse.json({ error: 'For a balance adjustment, the target partner must be specified.' }, { status: 400 });
         }
-        fromPartnerId = null;
         toPartnerId = parseInt(to_partner_id);
-        actionPerformerId = activePartner.id;
-        break;
-
-        
-      default:
-        // Use the IDs provided directly from the form for any other types
-        fromPartnerId = from_partner_id ? parseInt(from_partner_id) : null;
-        toPartnerId = to_partner_id ? parseInt(to_partner_id) : null;
-        actionPerformerId = activePartner.id;
         break;
     }
 
-    // For better display text, fetch the names of the partners involved.
     // Partner ids come from the request: each must be one of this account's partners.
-    const ownPartner = (partnerId: number) =>
-      prisma.partner.findFirst({ where: { id: partnerId, createdById: currentUserId } });
     if ([fromPartnerId, toPartnerId].some((pid) => pid !== null && !Number.isFinite(pid))) {
       return NextResponse.json({ error: 'Partner not found.' }, { status: 404 });
     }
+    const ownPartner = (partnerId: number) =>
+      prisma.partner.findFirst({ where: { id: partnerId, createdById: currentUserId } });
     const fromPartner = fromPartnerId ? await ownPartner(fromPartnerId) : null;
     const toPartner = toPartnerId ? await ownPartner(toPartnerId) : null;
     if ((fromPartnerId && !fromPartner) || (toPartnerId && !toPartner)) {
       return NextResponse.json({ error: 'Partner not found.' }, { status: 404 });
     }
-    const actionPerformer = actionPerformerId ? await ownPartner(actionPerformerId) : activePartner;
 
-    console.log(`Transaction creation - Type: ${type}`);
-    console.log(`From Partner ID: ${fromPartnerId} (${fromPartner?.name || 'N/A'})`);
-    console.log(`To Partner ID: ${toPartnerId} (${toPartner?.name || 'N/A'})`);
-    console.log(`Active Partner: ${activePartner.name} (ID: ${activePartner.id})`);
-
-    // Calculate balance for this transaction
-    const transactionDate = date ? new Date(date) : new Date();
-    
-    // Determine which partner this transaction affects for balance calculation
-    let affectedPartnerId: number | null = null;
-    
-    switch (type) {
-      case 'collection':
-      case 'balance_adjustment':
-      case 'CHIT_CONTRIBUTION':
-      case 'LOAN_REPAYMENT':
-        // These transactions bring money in - affect the receiving partner
-        affectedPartnerId = toPartnerId;
-        break;
-        
-      case 'expense':
-      case 'LOAN_DISBURSEMENT':
-      case 'AUCTION_PAYOUT':
-        // These transactions send money out - affect the sending partner
-        affectedPartnerId = fromPartnerId;
-        break;
-        
-      case 'transfer':
-      case TRANSACTION_TYPES_CONFIG.PARTNER_TO_PARTNER:
-        // For transfers, we store the balance of the sending partner (from_partner)
-        // since they are the one whose balance decreases
-        affectedPartnerId = fromPartnerId;
-        break;
-        
-      default:
-        // For other types, use the primary partner involved
-        affectedPartnerId = toPartnerId || fromPartnerId;
-        break;
-    }
-
-    // Get current balances
-    const currentPartnerBalance = affectedPartnerId 
-      ? await getCurrentPartnerBalance(affectedPartnerId, currentUserId)
-      : 0;
-    const currentTotalBalance = await getCurrentTotalBalance(currentUserId);
-
-    console.log(`Balance calculation for transaction type: ${type}`);
-    console.log(`Affected Partner ID: ${affectedPartnerId}`);
-    console.log(`From Partner ID: ${fromPartnerId}, To Partner ID: ${toPartnerId}`);
-    console.log(`Current Partner Balance: ${currentPartnerBalance}`);
-    console.log(`Current Total Balance: ${currentTotalBalance}`);
-
-    // Calculate new balances
-    const balanceCalculation = calculateTransactionBalance(
-      {
-        type,
-        amount: parseFloat(amount),
-        from_partner_id: fromPartnerId,
-        to_partner_id: toPartnerId
-      },
-      affectedPartnerId,
-      currentPartnerBalance,
-      currentTotalBalance
-    );
-
-    // Save the transaction using the new ID-based foreign keys
+    // Save the entry: lib/ledger works out its running balances under the partner-balance lock.
     const ctx = await auditContext(request, 'transaction.create');
-    const transaction = await withAudit(ctx, (tx) => tx.transaction.create({
-      data: {
+    const transaction = await withAudit(ctx, async (tx) => {
+      const entry = await appendEntry(tx, currentUserId, {
         type,
-        amount: parseFloat(amount),
+        amount: parsedAmount,
         date: transactionDate,
-        note,
-        createdById: currentUserId,
-        
-        // New ID-based foreign keys
-        from_partner_id: fromPartnerId,
-        to_partner_id: toPartnerId,
-        
-        // Balance tracking
-        partnerBalance: balanceCalculation.partnerBalance,
-        totalBalance: balanceCalculation.totalBalance,
-        
-        // Denormalized string fields for easy display (optional but recommended)
-        from_partner: fromPartner?.name || null,
-        to_partner: toPartner?.name || null,
-        action_performer: actionPerformer?.name || activePartner.name,
-        entered_by: activePartner.name,
-      },
-      include: {
-        fromPartner: true, // Include full partner objects in the response
-        toPartner: true,
-      }
-    }));
+        note: typeof note === 'string' ? note : null,
+        fromPartnerId,
+        toPartnerId,
+        // Denormalized names for display
+        fromPartnerName: fromPartner?.name || null,
+        toPartnerName: toPartner?.name || null,
+        actionPerformer: activePartner.name,
+        enteredBy: activePartner.name,
+      });
+      // Same response as before: the entry with its full partner objects.
+      return tx.transaction.findUniqueOrThrow({ where: { id: entry.id }, include: { fromPartner: true, toPartner: true } });
+    });
 
     const actorName = await getActorName(actorUserId);
     await notifyOtherAdmins({
       actorId: actorUserId,
       type: 'transaction',
       title: 'New Transaction',
-      message: `${actorName} added a ${type} transaction of ₹${amount}`,
+      message: `${actorName} added a ${type} transaction of ₹${parsedAmount}`,
       link: '/transactions',
     });
 
     return NextResponse.json(transaction, { status: 201 });
   } catch (error) {
-    console.error('Create transaction failed:', error);
-    return NextResponse.json({ error: 'Failed to create transaction' }, { status: 500 });
+    return errorResponse(toPublicLedgerError(error), 'Create transaction', 'Failed to create transaction');
   }
 }
 

@@ -27,6 +27,7 @@ export type EntryKind = (typeof ENTRY_KINDS)[keyof typeof ENTRY_KINDS];
 
 export type LedgerErrorCode =
   | 'NO_AUDIT_CONTEXT'
+  | 'WRONG_ISOLATION'
   | 'INVALID'
   | 'UNSUPPORTED_TYPE'
   | 'NOT_FOUND'
@@ -103,11 +104,22 @@ export interface PostAdjustmentInput {
 
 // ---------------------------------------------------------------------------------------------
 
-/** Throws unless the transaction carries audit context (audit.source set by setAuditContext / withAudit). */
+/**
+ * Throws unless the transaction carries audit context (audit.source set by setAuditContext /
+ * withAudit) and runs at READ COMMITTED. The running balances are read after the partner-balance
+ * lock is granted; only READ COMMITTED lets those reads see what the previous lock holder
+ * committed. A SERIALIZABLE / REPEATABLE READ snapshot is taken at the transaction's first
+ * statement (usually the lock itself, before the wait), so the new entry would be built on a stale
+ * latest row and every later running balance would carry the error forward.
+ */
 export async function assertAuditContext(tx: Tx): Promise<void> {
-  const rows = await tx.$queryRaw<{ src: string }[]>`SELECT coalesce(current_setting('audit.source', true), '') AS src`;
+  const rows = await tx.$queryRaw<{ src: string; iso: string }[]>`
+    SELECT coalesce(current_setting('audit.source', true), '') AS src, current_setting('transaction_isolation') AS iso`;
   if (!rows[0]?.src) {
     throw new LedgerError('NO_AUDIT_CONTEXT', 'Ledger writes must run inside withAudit (or a $transaction that calls setAuditContext).');
+  }
+  if (rows[0].iso !== 'read committed') {
+    throw new LedgerError('WRONG_ISOLATION', `Ledger writes must run at READ COMMITTED (this transaction is ${rows[0].iso}): the partner-balance lock serialises them.`);
   }
 }
 
@@ -117,6 +129,21 @@ async function setAuditReasonIfUnset(tx: Tx, reason: string | null | undefined):
   if (!text) return;
   await tx.$executeRaw`SELECT set_config('audit.reason', ${text}::text, true)
     WHERE coalesce(current_setting('audit.reason', true), '') = ''`;
+}
+
+/**
+ * The "entered by" name for an entry posted on behalf of an older one (a reversal, a moved copy,
+ * an adjustment): the first non-empty candidate, else the audit actor's name of this transaction,
+ * else 'system'. Legacy rows can carry an empty entered_by / action_performer, which appendEntry
+ * refuses, so a correction of such a row must not copy it blindly.
+ */
+export async function enteredByOrActor(tx: Tx, ...candidates: Array<string | null | undefined>): Promise<string> {
+  for (const c of candidates) {
+    const text = typeof c === 'string' ? c.trim() : '';
+    if (text) return text;
+  }
+  const rows = await tx.$queryRaw<{ name: string }[]>`SELECT coalesce(current_setting('audit.actor_name', true), '') AS name`;
+  return rows[0]?.name?.trim() || 'system';
 }
 
 const requireText = (value: unknown, what: string): string => {
@@ -307,6 +334,10 @@ export async function reverseEntry(
     throw new LedgerError('ALREADY_REVERSED', `Entry #${entryId} is already reversed by #${original.reversedBy.id}.`, entryId);
   }
 
+  // A legacy row may have an empty entered_by: the reversal is then entered by the actor.
+  const enteredBy = await enteredByOrActor(tx, opts.enteredBy, original.entered_by, original.action_performer);
+  const actionPerformer = (opts.enteredBy ?? '').trim() || (original.action_performer ?? '').trim() || enteredBy;
+
   return appendEntry(tx, ownerId, {
     type: original.type,
     amount: original.amount === 0 ? 0 : -original.amount,
@@ -315,8 +346,8 @@ export async function reverseEntry(
     toPartnerId: original.to_partner_id,
     fromPartnerName: original.from_partner,
     toPartnerName: original.to_partner,
-    enteredBy: opts.enteredBy ?? original.entered_by,
-    actionPerformer: opts.enteredBy ?? original.action_performer,
+    enteredBy,
+    actionPerformer,
     note: `Reversal of #${original.id}: ${why}`,
     category: original.category,
     entryKind: ENTRY_KINDS.REVERSAL,

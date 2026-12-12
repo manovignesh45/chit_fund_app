@@ -5,8 +5,8 @@
 // `set_config('ledger.maintenance', 'on', true)`:
 //   - DELETE and TRUNCATE (also via TRUNCATE ... CASCADE of another table) are refused;
 //   - UPDATE of amount, type, date, createdById, createdAt, reversesId, entryKind, the partner name
-//     snapshots, and from_partner_id / to_partner_id (except to NULL, the FK action when a partner
-//     is deleted) is refused;
+//     snapshots, and from_partner_id / to_partner_id (to another partner and to NULL: a partner with
+//     entries cannot be deleted, the FK's SET NULL is refused) is refused;
 //   - balances, note, category, entered_by, action_performer, the record links and updatedAt are free.
 // Then the app paths still work with the guard on: the recalculate-balances route (balances only),
 // the transactions classify route (category only), and a full flow through the real route handlers
@@ -200,18 +200,21 @@ test('DELETE, TRUNCATE and protected UPDATEs are refused; free columns are not',
     assert.equal(now.amount, original.amount); assert.equal(now.partnerBalance, original.partnerBalance);
   });
 
-  await t.test('a partner id may only become NULL (the FK action when the partner is deleted)', async () => {
+  await t.test('a partner id never becomes NULL: deleting a partner with entries is refused (the FK SET NULL fails)', async () => {
     const temp = await prisma.partner.create({ data: { name: `Temp ${tag}`, createdById: org.owner.id } });
     const a = await org.post({ type: 'RECORD_AMOUNT', amount: 300, toPartnerId: temp.id });
     const b = await org.post({ type: 'PARTNER_TO_PARTNER', amount: 50, fromPartnerId: temp.id, toPartnerId: org.me.id });
-    // FK ON DELETE SET NULL runs an UPDATE on "Transaction": allowed.
-    await withAudit(org.ctx({ action: 'partner.delete', reason: 'test' }), (tx) => tx.partner.delete({ where: { id: temp.id } }));
+    // FK ON DELETE SET NULL runs an UPDATE on "Transaction": refused, so the partner delete fails.
+    await assert.rejects(
+      withAudit(org.ctx({ action: 'partner.delete', reason: 'test' }), (tx) => tx.partner.delete({ where: { id: temp.id } })),
+      /cannot change (to|from)_partner_id/);
+    assert.equal(await prisma.partner.count({ where: { id: temp.id } }), 1, 'the partner is still there');
     const [a2, b2] = await Promise.all([a, b].map((x) => prisma.transaction.findUnique({ where: { id: x.id } })));
-    assert.equal(a2.to_partner_id, null); assert.equal(b2.from_partner_id, null); assert.equal(b2.to_partner_id, org.me.id);
-    assert.equal(a2.to_partner, `Temp ${tag}`, 'the name snapshot stays');
-    // A direct write to NULL is the same change: allowed. Back to a partner: refused.
-    await prisma.transaction.update({ where: { id: b.id }, data: { to_partner_id: null } });
-    await assert.rejects(prisma.transaction.update({ where: { id: b.id }, data: { to_partner_id: org.me.id } }), /cannot change to_partner_id/);
+    assert.equal(a2.to_partner_id, temp.id); assert.equal(b2.from_partner_id, temp.id); assert.equal(b2.to_partner_id, org.me.id);
+    // A direct write to NULL: refused too. Only the maintenance switch lifts it.
+    await assert.rejects(prisma.transaction.update({ where: { id: b.id }, data: { to_partner_id: null } }), /cannot change to_partner_id/);
+    await assert.rejects(prisma.transaction.update({ where: { id: a.id }, data: { to_partner_id: null } }), /cannot change to_partner_id/);
+    await maintenance((tx) => tx.transaction.update({ where: { id: b.id }, data: { to_partner_id: null } }));
     await maintenance((tx) => tx.transaction.update({ where: { id: b.id }, data: { to_partner_id: org.me.id } }));
   });
 

@@ -72,8 +72,9 @@ export interface RecordEntries {
 
 /**
  * Reverse every live entry of one record (the ids given plus the entries matching `linked`, of
- * this owner), in entry order, and return the reversals. Entries already reversed and reversal
- * rows are skipped, so the record's entries net to zero afterwards whatever was posted before.
+ * this owner), in entry order, and return the reversals. Entries already reversed, reversal rows
+ * and zero-amount entries (no money effect) are skipped, so the record's entries net to zero
+ * afterwards whatever was posted before.
  *
  * Legacy entry types ('loan_given', 'loan_repaid', ...) are not reversible by the ledger helpers
  * (the balance code paths disagree on them); such a record is refused with a 409 before anything
@@ -94,8 +95,9 @@ export async function reverseRecordEntries(
   if (record.linked) match.push(record.linked);
   if (match.length === 0) return [];
 
+  // Zero-amount entries (legacy rows) have no money effect: they are left as they are.
   const entries = await tx.transaction.findMany({
-    where: { createdById: ownerId, AND: [LIVE_ENTRY, { OR: match }] },
+    where: { createdById: ownerId, NOT: { amount: 0 }, AND: [LIVE_ENTRY, { OR: match }] },
     select: { id: true, type: true },
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
   });

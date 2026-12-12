@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import prisma from "../../../../lib/prisma";
-import { getCurrentUserId, getActorUserId } from "../../../../lib/auth";
+import { getCurrentUserId, getActorUserId, getLinkedPartnerId } from "../../../../lib/auth";
 import {
   generatePaymentSchedule,
   calculateNextPaymentDate,
@@ -16,7 +16,7 @@ import { notifyOtherAdmins, getActorName } from "../../../../lib/notifications";
 import { computeLoanDuePeriods, getLoanDueDate } from "../../../../lib/duesTracker";
 import { calculateLoanProfit } from "../../../../lib/financialUtils";
 import { NON_RECOVERABLE, RecoveryError } from "../../../../lib/loanRecovery";
-import { PublicError, errorResponse } from "../../../../lib/apiError";
+import { PublicError, errorResponse, staleRecordError } from "../../../../lib/apiError";
 import { parseListParams, type SortTarget } from "../../../../lib/list/server";
 import { buildMeta, MAX_PAGE_SIZE } from "../../../../lib/list/types";
 import { formatMoney } from "../../../../lib/format";
@@ -34,6 +34,19 @@ import {
   weeklyRemainingFromPayments,
 } from "../../../../lib/loanTopUp";
 import { businessDay, termsForPeriod, termsForRepayment, topUpTermsQuery } from "../../../../lib/loanTerms";
+
+/**
+ * A partner login records money only as its own partner: the active partner (x-active-partner)
+ * must be the partner linked to the login (as lib/loanRecoveryService enforces for receipts). An
+ * admin login may act for any of the owner's partners. Returns the 403 response, or null.
+ */
+async function refuseOtherPartner(request: NextRequest, partnerId: number): Promise<NextResponse | null> {
+  const linkedPartnerId = await getLinkedPartnerId(request);
+  if (linkedPartnerId && linkedPartnerId !== partnerId) {
+    return NextResponse.json({ error: "Record this under your own partner: switch the active partner to yours." }, { status: 403 });
+  }
+  return null;
+}
 
 /** ₹30,000 for whole rupees, ₹30,000.50 when there are paise. */
 function noteMoney(value: number): string {
@@ -1130,6 +1143,8 @@ async function createLoan(request: NextRequest, currentUserId: number) {
     if (!partner) {
       return NextResponse.json({ error: "Active partner not found" }, { status: 400 });
     }
+    const otherPartner = await refuseOtherPartner(request, partner.id);
+    if (otherPartner) return otherPartner;
 
     // ... (Validation and globalMember logic remains the same) ...
     const ctx = await auditContext(request, "loan.create");
@@ -1454,7 +1469,11 @@ async function addRepayment(request: NextRequest, id: number, currentUserId: num
       });
     
       return { repayment: createdRepayment, paymentAmount, borrowerName: loan.borrower?.name, loanId };
-    }, { isolationLevel: 'Serializable', timeout: 15000 });
+      // READ COMMITTED (the default), on purpose: the partner-balance lock above serialises the
+      // ledger writers, and every statement after it sees what the previous lock holder committed.
+      // Under SERIALIZABLE / REPEATABLE READ the snapshot is taken at the lock statement, before the
+      // wait, so appendEntry would build on a stale latest row (and overlapping writers fail 40001).
+    }, { timeout: 15000 });
 
     const actorUserId = (await getActorUserId(request)) ?? currentUserId;
     if (!('repayment' in result)) return result;
@@ -1647,7 +1666,8 @@ async function updateLoan(
     // The ledger entries this edit posted (reversals, re-posted copies, adjustments), entry order.
     return NextResponse.json({ ...loan, ledgerEntries: result.ledgerEntries, ledgerEntryIds: result.ledgerEntries.map((e) => e.id) });
   } catch (error) {
-    return errorResponse(toPublicLedgerError(error), "Update loan", "Failed to update loan");
+    // A stale edit (the loan changed since it was read: the guarded update matched nothing) is a 409.
+    return errorResponse(staleRecordError(toPublicLedgerError(error)), "Update loan", "Failed to update loan");
   }
 }
 
@@ -1679,10 +1699,16 @@ async function topUpLoan(request: NextRequest, id: number, currentUserId: number
     if (!partner) {
       return NextResponse.json({ error: "Active partner not found" }, { status: 400 });
     }
+    const otherPartner = await refuseOtherPartner(request, partner.id);
+    if (otherPartner) return otherPartner;
 
     const amount = typeof body?.amount === "number" ? body.amount : parseFloat(String(body?.amount ?? ""));
     const date = body?.date ? new Date(body.date) : new Date(NaN);
     if (Number.isNaN(date.getTime())) throw new PublicError("Please enter the date the top-up was given.", 400);
+    // IST calendar days (lib/loanTerms), as the terms after the top-up are priced from its day.
+    if (businessDay(date) > businessDay(new Date())) {
+      throw new PublicError("The top-up date cannot be in the future. Record it on the day the money is given.", 400);
+    }
     const optionalNumber = (value: unknown) =>
       value === undefined || value === null || value === "" ? undefined : typeof value === "number" ? value : parseFloat(String(value));
 
@@ -1842,27 +1868,39 @@ async function deleteLoan(request: NextRequest, id: number, currentUserId: numbe
 
       // 3. This loan's DOCUMENT_CHARGE entry. Entries written since the ledger links exist carry
       //    loanId (and are picked up with the other linked entries in step 4). Older ones have no
-      //    link: they are matched to the disbursement by date, amount, partner and createdAt, not
-      //    by the borrower's name (which can be edited after the loan was created); see
-      //    lib/documentChargeMatch.ts. Every loan that could compete for the same entries (same
-      //    owner, charge and disbursement day) is matched at once, so an entry that is another
-      //    loan's is never taken; equally plausible candidates are left alone. Entries already
-      //    linked to a loan, reversed, or reversals are not candidates.
+      //    link: they are matched to the disbursement by date, partner and createdAt (the amount
+      //    first, then without it, since the record's charge may have been edited), not by the
+      //    borrower's name (which can be edited after the loan was created); see
+      //    findUnlinkedDocumentCharge and lib/documentChargeMatch.ts. Every loan that could compete
+      //    for the same entries is matched at once, so an entry that is another loan's is never
+      //    taken; equally plausible candidates are left alone. Entries already linked to a loan,
+      //    reversed, or reversals are not candidates. When a charge is expected but not found for
+      //    sure, the loan is still deleted and the response carries a warning the page shows.
       let documentChargeTransaction: { id: number; date: Date } | null = null;
-      let ambiguousDocumentChargeIds: number[] | null = null;
+      let documentChargeWarning: string | null = null;
+      let documentChargeCandidateIds: number[] | null = null;
       const disbursement = existingLoan.transaction;
-      if (disbursement && existingLoan.documentCharge > 0) {
-        const found = await findUnlinkedDocumentCharge(tx, currentUserId, { id, documentCharge: existingLoan.documentCharge, disbursement });
+      if (disbursement) {
+        const found = await findUnlinkedDocumentCharge(tx, currentUserId, {
+          id, documentCharge: existingLoan.documentCharge, borrowerName: existingLoan.borrower?.name ?? null, disbursement,
+        });
         documentChargeTransaction = found.match;
-        ambiguousDocumentChargeIds = found.ambiguous;
-        const linkedCharge = await tx.transaction.count({
+        const linkedCharge = found.match ? 1 : await tx.transaction.count({
           where: { createdById: currentUserId, loanId: id, type: TRANSACTION_TYPES_CONFIG.DOCUMENT_CHARGE },
         });
-        if (linkedCharge === 0) {
-          if (!documentChargeTransaction && ambiguousDocumentChargeIds) {
-            console.warn(`DOCUMENT_CHARGE for loan ${id} is ambiguous (candidates ${ambiguousDocumentChargeIds.join(', ')}): none reversed, clean up by hand`);
-          } else if (!documentChargeTransaction) {
-            console.warn(`DOCUMENT_CHARGE transaction not found for loan ${id} with document charge ${existingLoan.documentCharge}`);
+        const charge = noteMoney(existingLoan.documentCharge);
+        const list = (ids: number[]) => ids.map((i) => `#${i}`).join(', ');
+        if (linkedCharge === 0 && found.ambiguous) {
+          console.warn(`DOCUMENT_CHARGE for loan ${id} is ambiguous (candidates ${found.ambiguous.join(', ')}): none reversed, clean up by hand`);
+          documentChargeCandidateIds = found.ambiguous;
+          documentChargeWarning = `The loan's ${charge} document charge entry could not be told apart from another loan's (ledger entries ${list(found.ambiguous)}), so it was kept. Check those entries and reverse the one that belonged to this loan.`;
+        } else if (linkedCharge === 0 && existingLoan.documentCharge > 0) {
+          console.warn(`DOCUMENT_CHARGE transaction not found for loan ${id} with document charge ${existingLoan.documentCharge}`);
+          if (found.unresolved) {
+            documentChargeCandidateIds = found.unresolved;
+            documentChargeWarning = `The loan's ${charge} document charge entry was not found for sure: ledger ${found.unresolved.length === 1 ? 'entry' : 'entries'} ${list(found.unresolved)} of the same day and partner ${found.unresolved.length === 1 ? 'is' : 'are'} not linked to any loan, so nothing was reversed for the charge. Check ${found.unresolved.length === 1 ? 'it' : 'them'} and reverse the one that belonged to this loan.`;
+          } else {
+            documentChargeWarning = `No ledger entry was found for the loan's ${charge} document charge, so nothing was reversed for it. If the charge was recorded, check the ledger for that entry.`;
           }
         }
       }
@@ -1895,20 +1933,20 @@ async function deleteLoan(request: NextRequest, id: number, currentUserId: numbe
 
       return {
         reversedTransactionIds: reversals.map((r) => r.reversesId as number),
-        documentCharge: existingLoan.documentCharge,
-        ambiguousDocumentChargeIds: documentChargeTransaction ? null : ambiguousDocumentChargeIds,
+        documentChargeWarning,
+        documentChargeCandidateIds,
       };
     });
 
-    const reversedTransactionIds = transactionData.reversedTransactionIds;
-    const ambiguousIds = transactionData.ambiguousDocumentChargeIds;
-    if (ambiguousIds) {
-      // Optional fields: the loan is gone and its disbursement reversed; the charge entry needs a person.
+    const { reversedTransactionIds, documentChargeWarning, documentChargeCandidateIds } = transactionData;
+    if (documentChargeWarning) {
+      // Optional fields (the loans pages show the warning): the loan is gone and its disbursement
+      // reversed; the charge entry needs a person.
       return NextResponse.json({
         message: "Loan deleted successfully",
         reversedTransactionIds,
-        documentChargeWarning: `The loan's ${noteMoney(transactionData.documentCharge)} document charge entry could not be told apart from another loan's (ledger entries ${ambiguousIds.map((i) => `#${i}`).join(', ')}), so it was kept. Check those entries and reverse the one that belonged to this loan.`,
-        documentChargeCandidateIds: ambiguousIds,
+        documentChargeWarning,
+        ...(documentChargeCandidateIds ? { documentChargeCandidateIds } : {}),
       });
     }
     return NextResponse.json({ message: "Loan deleted successfully", reversedTransactionIds });
@@ -2067,7 +2105,8 @@ async function deleteRepayment(request: NextRequest, id: number, currentUserId: 
               message: 'Repayment deleted successfully',
               reversedTransactionIds: reversals.map((r) => r.reversesId as number),
           });
-        }, { isolationLevel: 'Serializable', timeout: 15000 });
+          // READ COMMITTED on purpose (see addRepayment): the lock serialises the ledger writers.
+        }, { timeout: 15000 });
         return response;
 
     } catch (error) {

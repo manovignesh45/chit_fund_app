@@ -257,7 +257,10 @@ test('loan delete reverses its own document charge', async (t) => {
       warnings.length = 0;
       const r = await o.deleteLoan(legacy.loan.id);
       assert.equal(r.status, 200);
-      assert.equal(r.json.documentChargeWarning, undefined);
+      // The newer loan's entry is that loan's (amount + closest createdAt), so nothing is unresolved:
+      // the response says no entry was found (the loans pages show it), and the log says so too.
+      assert.match(r.json.documentChargeWarning, /No ledger entry was found for the loan's ₹1,000 document charge/);
+      assert.equal(r.json.documentChargeCandidateIds, undefined);
       assert.ok(warnings.some((w) => w.includes('DOCUMENT_CHARGE transaction not found')), 'logs that no entry was found, as before');
       await o.assertReversed([legacy.disbursementId], r.json);
       assert.deepEqual(await o.liveIds(), [newer.disbursementId, newer.chargeId]);
