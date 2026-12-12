@@ -22,6 +22,7 @@ import { formatMoney } from "../../../../lib/format";
 import { auditContext } from "../../../../lib/audit/context";
 import { requireDeleteReason } from "../../../../lib/audit/reason";
 import { recordEvent, setAuditContext, withAudit } from "../../../../lib/audit/withAudit";
+import { matchDocumentChargesToLoans } from "../../../../lib/documentChargeMatch";
 
 /** ₹30,000 for whole rupees, ₹30,000.50 when there are paise. */
 function noteMoney(value: number): string {
@@ -1235,10 +1236,11 @@ async function createLoan(request: NextRequest, currentUserId: number) {
       });
 
       // 2. Create the DOCUMENT_CHARGE transaction if applicable (the charge kept
-      //    back from the gross disbursement). Loan deletion and the amount flow
-      //    tally find this entry by type + amount + date + the exact note
-      //    "Document charge for loan to <borrowerName>" (there is no FK), so keep
-      //    this note unchanged.
+      //    back from the gross disbursement). There is no FK: loan deletion and the
+      //    amount flow tally find this entry by type + amount + date + partner and a
+      //    createdAt right after the disbursement's (lib/documentChargeMatch.ts), with
+      //    the note "Document charge for loan to <borrowerName>" as the fallback. Keep
+      //    it right after the disbursement, in this transaction, with this note.
       let documentChargeTransaction = null;
       if (documentCharge > 0 && documentChargeBalanceCalculation) {
         documentChargeTransaction = await tx.transaction.create({
@@ -1644,7 +1646,8 @@ async function deleteLoan(request: NextRequest, id: number, currentUserId: numbe
               id: true,
               date: true,
               createdAt: true,
-              type: true
+              type: true,
+              from_partner_id: true
             }
           },
           repayments: {
@@ -1687,44 +1690,46 @@ async function deleteLoan(request: NextRequest, id: number, currentUserId: numbe
       // 3. Find the LOAN_DISBURSEMENT transaction (from loan creation)
       const disbursementTransactionId = existingLoan.transaction?.id;
 
-      // 4. Find any DOCUMENT_CHARGE transaction for this loan
-      // Search for DOCUMENT_CHARGE transaction created around the same time for the same borrower
-      let documentChargeTransaction = null;
-      if (existingLoan.transaction && existingLoan.documentCharge > 0) {
-        // Try to find by exact note format first
-        documentChargeTransaction = await tx.transaction.findFirst({
-          where: {
-            type: TRANSACTION_TYPES_CONFIG.DOCUMENT_CHARGE,
-            createdById: currentUserId,
-            date: existingLoan.transaction.date,
-            amount: existingLoan.documentCharge,
-            note: `Document charge for loan to ${existingLoan.borrower?.name || ''}`
-          },
-          select: {
-            id: true,
-            date: true,
-            createdAt: true
-          }
+      // 4. Find this loan's DOCUMENT_CHARGE entry (no FK; see lib/documentChargeMatch.ts). It is
+      //    linked to the disbursement by date, amount, partner and createdAt, not by the borrower's
+      //    name (which can be edited after the loan was created). Every loan that could compete for
+      //    the same entries (same owner, charge and disbursement day) is matched at once, so an
+      //    entry that is another loan's is never taken; equally plausible candidates are left alone.
+      let documentChargeTransaction: { id: number; date: Date } | null = null;
+      let ambiguousDocumentChargeIds: number[] | null = null;
+      const disbursement = existingLoan.transaction;
+      if (disbursement && existingLoan.documentCharge > 0) {
+        const charge = existingLoan.documentCharge;
+        const amount = { gte: charge - 0.005, lte: charge + 0.005 };
+        const dayStart = new Date(`${disbursement.date.toISOString().slice(0, 10)}T00:00:00.000Z`);
+        const day = { gte: dayStart, lt: new Date(dayStart.getTime() + 24 * 60 * 60 * 1000) };
+        const entries = await tx.transaction.findMany({
+          where: { type: TRANSACTION_TYPES_CONFIG.DOCUMENT_CHARGE, createdById: currentUserId, amount, date: day },
+          select: { id: true, amount: true, date: true, createdAt: true, to_partner_id: true, note: true },
         });
-
-        // If not found by exact note, try broader search
-        if (!documentChargeTransaction && existingLoan.borrower?.name) {
-          documentChargeTransaction = await tx.transaction.findFirst({
-            where: {
-              type: TRANSACTION_TYPES_CONFIG.DOCUMENT_CHARGE,
-              createdById: currentUserId,
-              date: existingLoan.transaction.date,
-              amount: existingLoan.documentCharge,
-              note: {
-                contains: existingLoan.borrower.name
-              }
-            },
+        if (entries.length > 0) {
+          const siblings = await tx.loan.findMany({
+            where: { createdById: currentUserId, documentCharge: amount, transaction: { is: { date: day } } },
             select: {
               id: true,
-              date: true,
-              createdAt: true
-            }
+              documentCharge: true,
+              borrower: { select: { name: true } },
+              transaction: { select: { date: true, createdAt: true, from_partner_id: true } },
+            },
           });
+          const match = matchDocumentChargesToLoans(
+            siblings.map((l) => ({
+              id: l.id,
+              documentCharge: l.documentCharge,
+              borrowerName: l.borrower?.name ?? null,
+              disbursement: l.transaction
+                ? { date: l.transaction.date, createdAt: l.transaction.createdAt, partnerId: l.transaction.from_partner_id }
+                : null,
+            })),
+            entries.map((e) => ({ ...e, partnerId: e.to_partner_id }))
+          );
+          documentChargeTransaction = match.byLoan.get(id) ?? null;
+          ambiguousDocumentChargeIds = match.ambiguous.get(id) ?? null;
         }
       }
 
@@ -1750,6 +1755,8 @@ async function deleteLoan(request: NextRequest, id: number, currentUserId: numbe
           earliestTransactionDate = documentChargeTransaction.date;
           earliestTransactionId = documentChargeTransaction.id;
         }
+      } else if (ambiguousDocumentChargeIds) {
+        console.warn(`DOCUMENT_CHARGE for loan ${id} is ambiguous (candidates ${ambiguousDocumentChargeIds.join(', ')}): none deleted, clean up by hand`);
       } else if (existingLoan.documentCharge > 0) {
         console.warn(`DOCUMENT_CHARGE transaction not found for loan ${id} with document charge ${existingLoan.documentCharge}`);
       }
@@ -1785,7 +1792,9 @@ async function deleteLoan(request: NextRequest, id: number, currentUserId: numbe
       return {
         transactionIdsToDelete,
         earliestTransactionDate,
-        earliestTransactionId
+        earliestTransactionId,
+        documentCharge: existingLoan.documentCharge,
+        ambiguousDocumentChargeIds,
       };
     }, {
       timeout: 10000, // 10 seconds timeout for deletion operations
@@ -1800,6 +1809,15 @@ async function deleteLoan(request: NextRequest, id: number, currentUserId: numbe
       );
     }
 
+    const ambiguousIds = transactionData.ambiguousDocumentChargeIds;
+    if (ambiguousIds) {
+      // Optional fields: the loan and its disbursement are gone; the charge entry needs a person.
+      return NextResponse.json({
+        message: "Loan deleted successfully",
+        documentChargeWarning: `The loan's ${noteMoney(transactionData.documentCharge)} document charge entry could not be told apart from another loan's (ledger entries ${ambiguousIds.map((i) => `#${i}`).join(', ')}), so it was kept. Check those entries and delete the one that belonged to this loan.`,
+        documentChargeCandidateIds: ambiguousIds,
+      });
+    }
     return NextResponse.json({ message: "Loan deleted successfully" });
   } catch (error) {
     if (error instanceof RecoveryError) {

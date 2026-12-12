@@ -89,6 +89,7 @@ graphify-out
 backups/
 *.sql
 !**/prisma/migrations/**/migration.sql
+!scripts/sql/*.sql
 *.db
 *.xlsx
 .playwright-mcp/

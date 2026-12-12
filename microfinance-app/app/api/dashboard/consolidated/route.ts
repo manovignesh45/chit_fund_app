@@ -254,7 +254,7 @@ async function getAmountFlowTally(currentUserId: number) {
           amount: true,
           documentCharge: true,
           borrower: { select: { name: true } },
-          transaction: { select: { amount: true, date: true } },
+          transaction: { select: { amount: true, date: true, createdAt: true, from_partner_id: true } },
         },
         orderBy: { id: 'asc' },
       }),
@@ -265,7 +265,7 @@ async function getAmountFlowTally(currentUserId: number) {
       }),
       prisma.transaction.findMany({
         where: { createdById: currentUserId, type: 'DOCUMENT_CHARGE' },
-        select: { id: true, amount: true, date: true, note: true },
+        select: { id: true, amount: true, date: true, note: true, createdAt: true, to_partner_id: true },
         orderBy: [{ date: 'asc' }, { id: 'asc' }],
       }),
       getBalanceSummary(currentUserId),
@@ -286,6 +286,8 @@ async function getAmountFlowTally(currentUserId: number) {
       amount: loan.amount,
       documentCharge: loan.documentCharge || 0,
       disbursementTransactionDate: loan.transaction?.date ?? null,
+      disbursementCreatedAt: loan.transaction?.createdAt ?? null,
+      disbursementPartnerId: loan.transaction?.from_partner_id ?? null,
       ledgerDisbursed: loan.transaction ? loan.transaction.amount : null,
     }));
 
@@ -302,7 +304,7 @@ async function getAmountFlowTally(currentUserId: number) {
       ledgerBalance: balanceSummary.totalBalance,
       runningBalance: latestTransaction ? latestTransaction.totalBalance ?? 0 : null,
       loans: tallyLoans,
-      documentCharges,
+      documentCharges: documentCharges.map(({ to_partner_id, ...c }) => ({ ...c, partnerId: to_partner_id })),
     });
 
     return NextResponse.json(tally);

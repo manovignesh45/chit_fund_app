@@ -20,6 +20,7 @@
  * cash than the records explain.
  */
 import { loanCashGiven } from './centralizedFinancialCalculations';
+import { matchDocumentChargesToLoans } from './documentChargeMatch';
 
 export type TallyDirection = 'in' | 'out';
 
@@ -39,6 +40,9 @@ export interface TallyLoanInput {
   documentCharge: number;
   /** Disbursement transaction date (for matching its document-charge entry); null without one. */
   disbursementTransactionDate: Date | string | null;
+  /** Disbursement transaction createdAt and from_partner_id: link it to its document-charge entry. */
+  disbursementCreatedAt?: Date | string | null;
+  disbursementPartnerId?: number | null;
   /** Amount of the loan's linked disbursement transaction; null when it has none. */
   ledgerDisbursed: number | null;
 }
@@ -48,6 +52,9 @@ export interface TallyDocumentChargeInput {
   amount: number;
   date: Date | string;
   note: string | null;
+  createdAt?: Date | string | null;
+  /** to_partner_id */
+  partnerId?: number | null;
 }
 
 export interface TallyLoanDetail {
@@ -150,7 +157,6 @@ const OTHER_LABELS: Readonly<Record<string, string>> = {
 };
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
-const dayKey = (d: Date | string) => new Date(d).toISOString().slice(0, 10);
 
 function row(key: string, label: string, direction: TallyDirection, records: number, ledger: number): TallyRow {
   const r = round2(records);
@@ -159,34 +165,27 @@ function row(key: string, label: string, direction: TallyDirection, records: num
 }
 
 /**
- * Pair each DOCUMENT_CHARGE entry with its loan. There is no foreign key: loan creation writes
- * the entry with the disbursement's date, the charge as amount and the note
- * "Document charge for loan to <borrower>" (the same match loan deletion uses).
+ * Pair each DOCUMENT_CHARGE entry with its loan. There is no foreign key; the rule (shared with
+ * loan deletion) is in lib/documentChargeMatch.ts: linked to the disbursement by date, amount,
+ * partner and createdAt, with the note's borrower name as the fallback. Loans whose entry cannot
+ * be told apart from another loan's are left unmatched (they show as a missing charge).
  */
 export function matchDocumentCharges(
   loans: TallyLoanInput[],
   charges: TallyDocumentChargeInput[]
 ): { byLoan: Map<number, TallyDocumentChargeInput>; unmatched: TallyDocumentChargeInput[] } {
-  const byLoan = new Map<number, TallyDocumentChargeInput>();
-  const used = new Set<number>();
-  for (const loan of loans) {
-    if (!(loan.documentCharge > 0) || !loan.disbursementTransactionDate) continue;
-    const day = dayKey(loan.disbursementTransactionDate);
-    const name = loan.borrower.trim().toLowerCase();
-    const match = charges.find(
-      (c) =>
-        !used.has(c.id) &&
-        Math.abs(c.amount - loan.documentCharge) < 0.005 &&
-        dayKey(c.date) === day &&
-        !!name &&
-        (c.note ?? '').toLowerCase().includes(name)
-    );
-    if (match) {
-      byLoan.set(loan.id, match);
-      used.add(match.id);
-    }
-  }
-  return { byLoan, unmatched: charges.filter((c) => !used.has(c.id)) };
+  const { byLoan, unmatched } = matchDocumentChargesToLoans(
+    loans.map((loan) => ({
+      id: loan.id,
+      documentCharge: loan.documentCharge,
+      borrowerName: loan.borrower,
+      disbursement: loan.disbursementTransactionDate
+        ? { date: loan.disbursementTransactionDate, createdAt: loan.disbursementCreatedAt ?? null, partnerId: loan.disbursementPartnerId ?? null }
+        : null,
+    })),
+    charges
+  );
+  return { byLoan, unmatched };
 }
 
 export function computeAmountFlowTally(input: AmountFlowTallyInput): AmountFlowTally {
