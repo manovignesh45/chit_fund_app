@@ -842,6 +842,14 @@ export function describeEvent(event: Pick<AuditEvent, 'primary' | 'rowCount' | '
   if (action === 'user.change-password') return `changed the password of ${target}`;
   if (action === 'chitfund.member.add' && row.tableName === 'Member') return `added ${target} to ${refLabel('ChitFund', data.chitFundId, refs)}`;
   if (action === 'chitfund.member.remove' && row.tableName === 'Member') return `removed ${target} from ${refLabel('ChitFund', data.chitFundId, refs)}`;
+  if (action === 'loan.topup') {
+    // The loan's UPDATE is the headline row; the top-up is the difference in its amount.
+    const loanLabel = row.tableName === 'Loan' ? target : refLabel('Loan', data.loanId, refs);
+    const added = row.tableName === 'Loan' && typeof row.newData?.amount === 'number' && typeof row.oldData?.amount === 'number'
+      ? row.newData.amount - row.oldData.amount
+      : row.tableName === 'LoanTopUp' || (row.tableName === 'Transaction' && data.entryKind === 'TOPUP') ? data.amount : null;
+    return `recorded a top-up on ${loanLabel}${typeof added === 'number' ? ` — ${formatFieldValue('Loan', 'amount', added, refs)}` : ''}`;
+  }
   if (action.startsWith('loan.recovery.')) {
     const verb = RECOVERY_VERBS[action.slice('loan.recovery.'.length)];
     if (verb) return `${verb} ${row.tableName === 'Loan' ? target : refLabel('Loan', data.loanId, refs)}`;

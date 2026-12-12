@@ -59,7 +59,10 @@ await setAuditContext(tx, ctx);
 - `auditContext(request, action)` takes the actor from the session (a partner login acts on the
   owner's data: actor = the person, `dataOwnerId` = the org), the reason (`x-audit-reason` header
   or `?reason=`), IP and user agent. `systemContext(job)` for background work (`source = 'system'`).
-- Money-record deletes require a reason (`lib/audit/reason.ts`, `requireDeleteReason`).
+- Money-record deletes require a reason (`lib/audit/reason.ts`, `requireDeleteReason`), and so do
+  money-field edits (`requireEditReason`): a loan's amount, document charge or disbursement date, a
+  contribution's or auction's amount or date, and a loan top-up (`loan.topup`, its note is the
+  reason). Those edits post ledger corrections in the same transaction (`lib/ledger/edits.ts`).
 - `recordEvent(ctx, action, details)` for events with no row change. It never throws.
 
 ## The coverage gate and the tests

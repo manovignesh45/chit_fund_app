@@ -185,8 +185,9 @@ export const chitFundAPI = {
       body: JSON.stringify(data),
     }),
 
-  updateContribution: (id: number, contributionId: number, data: any) =>
-    fetchAPI<any>(`/chit-funds/consolidated?action=update-contribution&id=${id}`, {
+  /** `reason` (5+ characters) is required when the amount or paid date changes (kept in the audit log). */
+  updateContribution: (id: number, contributionId: number, data: any, reason?: string) =>
+    fetchAPI<any>(`/chit-funds/consolidated?action=update-contribution&id=${id}${reason ? withReason(reason) : ''}`, {
       method: 'PUT',
       body: JSON.stringify({ contributionId, ...data }),
     }),
@@ -206,8 +207,9 @@ export const chitFundAPI = {
       body: JSON.stringify(data),
     }),
 
-  updateAuction: (id: number, auctionId: number, data: any) =>
-    fetchAPI<any>(`/chit-funds/consolidated?action=update-auction&id=${id}`, {
+  /** `reason` (5+ characters) is required when the amount or date changes (kept in the audit log). */
+  updateAuction: (id: number, auctionId: number, data: any, reason?: string) =>
+    fetchAPI<any>(`/chit-funds/consolidated?action=update-auction&id=${id}${reason ? withReason(reason) : ''}`, {
       method: 'PUT',
       body: JSON.stringify({ auctionId, ...data }),
     }),

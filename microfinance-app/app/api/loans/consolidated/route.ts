@@ -10,7 +10,7 @@ import {
 } from "../../../../lib/paymentSchedule";
 import { TRANSACTION_TYPES_CONFIG } from "../../../../config/config";
 import { appendEntry, lockPartnerBalances } from "../../../../lib/ledger";
-import { LIVE_ENTRY, resolveEnteredBy, reverseRecordEntries, toPublicLedgerError } from "../../../../lib/ledger/deletes";
+import { resolveEnteredBy, reverseRecordEntries, toPublicLedgerError } from "../../../../lib/ledger/deletes";
 import { autoUpdateCurrentMonths, invalidateCurrentMonths } from "../../../../lib/timeUtils";
 import { notifyOtherAdmins, getActorName } from "../../../../lib/notifications";
 import { computeLoanDuePeriods, getLoanDueDate } from "../../../../lib/duesTracker";
@@ -21,9 +21,18 @@ import { parseListParams, type SortTarget } from "../../../../lib/list/server";
 import { buildMeta, MAX_PAGE_SIZE } from "../../../../lib/list/types";
 import { formatMoney } from "../../../../lib/format";
 import { auditContext } from "../../../../lib/audit/context";
-import { requireDeleteReason } from "../../../../lib/audit/reason";
+import { requireDeleteReason, requireEditReason } from "../../../../lib/audit/reason";
 import { recordEvent, setAuditContext, withAudit } from "../../../../lib/audit/withAudit";
-import { matchDocumentChargesToLoans } from "../../../../lib/documentChargeMatch";
+import { correctLoanLedger, findUnlinkedDocumentCharge, postLoanTopUp, sameMoney, utcDay, type LoanMoneyChanges } from "../../../../lib/ledger/edits";
+import {
+  TopUpError,
+  loanKind,
+  planTopUp,
+  reducingRemainingByReplay,
+  remainingAfterAmountCorrection,
+  round2,
+  weeklyRemainingFromPayments,
+} from "../../../../lib/loanTopUp";
 
 /** ₹30,000 for whole rupees, ₹30,000.50 when there are paise. */
 function noteMoney(value: number): string {
@@ -213,6 +222,14 @@ export async function POST(request: NextRequest) {
           );
         }
         return await addRepayment(request, id, currentUserId);
+      case "topup":
+        if (!id) {
+          return NextResponse.json(
+            { error: "Loan ID is required" },
+            { status: 400 }
+          );
+        }
+        return await topUpLoan(request, id, currentUserId);
       case "update-overdue":
         if (id) {
           return await updateOverdue(request, id, currentUserId);
@@ -453,6 +470,11 @@ async function getLoanDetail(
       include: {
         borrower: true,
         repayments: { select: { amount: true, paymentType: true, paidDate: true, period: true, principalComponent: true, interestComponent: true } },
+        // Money given later (decision D3), newest last; the loan amount already includes them.
+        topUps: {
+          select: { id: true, amount: true, date: true, note: true, createdAt: true, transactionId: true, partner: { select: { id: true, name: true } } },
+          orderBy: [{ date: "asc" }, { id: "asc" }],
+        },
         _count: {
           select: { repayments: true },
         },
@@ -1370,6 +1392,10 @@ async function addRepayment(request: NextRequest, id: number, currentUserId: num
         newRemainingAmount = Math.max(0, loan.remainingAmount - principalReduction);
       
         console.log(`Reducing Balance Calculation: Principal=${loan.remainingAmount}, Interest=${calculatedInterest}, Reduction=${principalReduction}, NewPrincipal=${newRemainingAmount}`);
+      } else if (loan.loanType === "Weekly" && await tx.loanTopUp.count({ where: { loanId } }) > 0) {
+        // A weekly loan with top-ups: its amount grew after some weeks were paid, so the period
+        // ratio below no longer applies; weekly loans charge no interest, so every payment is principal.
+        newRemainingAmount = weeklyRemainingFromPayments(loan.amount, allRepayments);
       } else if (loan.loanType === "Weekly") {
         // For weekly loans: remaining = original amount - (completed periods / (total periods - 1)) * original amount
         const progressRatio = completedPeriods / (loan.duration - 1);
@@ -1436,7 +1462,12 @@ async function addRepayment(request: NextRequest, id: number, currentUserId: num
   }
 }
 
-// Handler for updating a loan
+// Handler for updating a loan.
+// Money fields follow the append-only ledger rule (lib/ledger/edits.ts): a changed amount ("Correct
+// amount"), document charge or disbursement date needs a reason (decision D4) and posts ledger
+// entries in the same audited transaction as the loan update: an adjustment for the difference, or
+// for a new date the original entries reversed and appended again. More money given later is a
+// top-up (action=topup), not an amount edit. Other fields (borrower, purpose, status...) need no reason.
 async function updateLoan(
   request: NextRequest,
   id: number,
@@ -1466,9 +1497,43 @@ async function updateLoan(
       return NextResponse.json({ error: 'Use the recovery actions for loans with recovery history' }, { status: 409 });
     }
 
+    // Which money fields really change. The edit page always sends every field, so a field equal
+    // to the stored value (a date on the same day) is not a change.
+    const parseMoney = (value: unknown, label: string): number => {
+      const n = typeof value === "number" ? value : parseFloat(String(value));
+      if (!Number.isFinite(n) || n < 0) throw new PublicError(`Please enter a valid ${label}.`, 400);
+      return n;
+    };
+    const changes: LoanMoneyChanges = {};
+    if (body.amount) {
+      const amount = parseMoney(body.amount, "loan amount");
+      if (amount <= 0) throw new PublicError("Please enter a valid loan amount.", 400);
+      if (!sameMoney(amount, currentLoan.amount)) changes.amount = amount;
+    }
+    if (body.documentCharge !== undefined && body.documentCharge !== null && body.documentCharge !== "") {
+      const charge = parseMoney(body.documentCharge, "document charge");
+      if (!sameMoney(charge, currentLoan.documentCharge || 0)) changes.documentCharge = charge;
+    }
+    if (body.disbursementDate) {
+      const date = new Date(body.disbursementDate);
+      if (Number.isNaN(date.getTime())) throw new PublicError("Please enter a valid disbursement date.", 400);
+      if (utcDay(date) !== utcDay(currentLoan.disbursementDate)) changes.disbursementDate = date;
+    }
+    const moneyFields = [
+      changes.amount !== undefined && "the loan amount",
+      changes.documentCharge !== undefined && "the document charge",
+      changes.disbursementDate && "the disbursement date",
+    ].filter(Boolean) as string[];
+
     // The borrower and loan edits commit together, attributed in the audit log.
     const ctx = await auditContext(request, "loan.update");
-    const loan = await withAudit(ctx, async (tx) => {
+    if (moneyFields.length) {
+      const missingReason = requireEditReason(ctx, moneyFields.join(" and "));
+      if (missingReason) return missingReason;
+    }
+    const reason = ctx.reason?.trim() ?? "";
+
+    const result = await withAudit(ctx, async (tx) => {
       // Update the global member if needed
       if (body.borrowerName || body.contact) {
         await tx.globalMember.update({
@@ -1486,34 +1551,51 @@ async function updateLoan(
         });
       }
 
+      // Ledger first (adjustments / re-posted entries), all or nothing with the loan update below.
+      let ledger: { entries: { id: number; type: string; amount: number; entryKind: string | null; reversesId: number | null }[]; transactionId: number | null } = { entries: [], transactionId: null };
+      let remainingAmount: number | undefined;
+      if (moneyFields.length) {
+        const enteredBy = await resolveEnteredBy(tx, currentUserId, request.headers.get("x-active-partner"));
+        ledger = await correctLoanLedger(tx, currentUserId, {
+          id,
+          transactionId: currentLoan.transactionId,
+          documentCharge: currentLoan.documentCharge || 0,
+          label: `loan #${id} (${currentLoan.borrower?.name ?? "borrower"})`,
+        }, changes, reason, enteredBy);
+        if (changes.amount !== undefined) {
+          const [repayments, topUps] = await Promise.all([
+            tx.repayment.findMany({ where: { loanId: id }, select: { period: true, amount: true, paymentType: true, paidDate: true, principalComponent: true } }),
+            tx.loanTopUp.count({ where: { loanId: id } }),
+          ]);
+          remainingAmount = remainingAfterAmountCorrection(
+            { ...currentLoan, duration: body.duration ? parseInt(body.duration) : currentLoan.duration },
+            changes.amount, repayments, topUps > 0);
+        }
+      }
+
       // Update the loan
-      return (tx as any).loan.update({
+      const loan = await (tx as any).loan.update({
         where: { id, nonRecoverableAt: null, updatedAt: currentLoan.updatedAt },
         data: {
           loanType: body.loanType,
-          amount: body.amount ? parseFloat(body.amount) : undefined,
+          amount: changes.amount,
           interestRate: body.interestRate
             ? parseFloat(body.interestRate)
             : undefined,
           interestPercentage: body.interestPercentage
             ? parseFloat(body.interestPercentage)
             : undefined,
-          documentCharge:
-            body.documentCharge !== undefined
-              ? parseFloat(body.documentCharge)
-              : undefined,
+          documentCharge: changes.documentCharge,
           installmentAmount:
             body.installmentAmount !== undefined
               ? parseFloat(body.installmentAmount)
               : undefined,
           duration: body.duration ? parseInt(body.duration) : undefined,
-          disbursementDate: body.disbursementDate
-            ? new Date(body.disbursementDate)
-            : undefined,
+          disbursementDate: changes.disbursementDate,
           repaymentType: body.repaymentType,
           remainingAmount: body.remainingAmount
             ? parseFloat(body.remainingAmount)
-            : undefined,
+            : remainingAmount,
           status: body.status,
           purpose: body.purpose,
           // Add support for updating currentMonth
@@ -1521,12 +1603,19 @@ async function updateLoan(
             body.currentMonth !== undefined
               ? parseInt(body.currentMonth)
               : undefined,
+          // The disbursement was re-posted on a new date: the loan's 1:1 link follows the new entry.
+          ...(ledger.transactionId ? { transactionId: ledger.transactionId } : {}),
         },
         include: {
           borrower: true,
         },
       });
+      return {
+        loan,
+        ledgerEntries: ledger.entries.map((e) => ({ id: e.id, type: e.type, amount: e.amount, entryKind: e.entryKind, reversesId: e.reversesId })),
+      };
     });
+    const loan = result.loan;
 
     // Recalculate the next payment date based on the updated loan details.
     // Only a derived column changes here (no audit row), so this stays outside the transaction.
@@ -1548,13 +1637,120 @@ async function updateLoan(
       // Continue even if next payment date calculation fails
     }
 
-    return NextResponse.json(loan);
+    // The ledger entries this edit posted (reversals, re-posted copies, adjustments), entry order.
+    return NextResponse.json({ ...loan, ledgerEntries: result.ledgerEntries, ledgerEntryIds: result.ledgerEntries.map((e) => e.id) });
   } catch (error) {
-    console.error("Error updating loan:", error);
-    return NextResponse.json(
-      { error: "Failed to update loan" },
-      { status: 500 }
-    );
+    return errorResponse(toPublicLedgerError(error), "Update loan", "Failed to update loan");
+  }
+}
+
+/**
+ * Records a top-up: more money given on an active loan, on its own date (decision D3,
+ * lib/loanTopUp.ts). The paying partner is the active partner (x-active-partner), looked up like
+ * createLoan does. In one audited transaction: a TOPUP LOAN_DISBURSEMENT entry from that partner
+ * linked to the loan, its LoanTopUp row, and the loan's new amount, remaining principal, monthly
+ * interest (monthly loans) and installment for the periods still unpaid. Payments already made stay
+ * as they are. The reason / note is required.
+ */
+async function topUpLoan(request: NextRequest, id: number, currentUserId: number) {
+  try {
+    const body = await request.json().catch(() => ({}));
+    const ctx = await auditContext(request, "loan.topup");
+    // The dialog's "reason / note" is both the top-up's note and the audit reason.
+    const note = typeof body?.note === "string" && body.note.trim() ? body.note.trim().slice(0, 500) : ctx.reason?.trim() ?? "";
+    const missingReason = requireEditReason({ reason: note }, "the loan amount (a reason or note for the top-up)");
+    if (missingReason) return missingReason;
+    if (!ctx.reason) ctx.reason = note;
+
+    const activePartnerName = request.headers.get("x-active-partner");
+    if (!activePartnerName) {
+      return NextResponse.json({ error: "Active partner not selected" }, { status: 400 });
+    }
+    const partner = await prisma.partner.findFirst({
+      where: { name: activePartnerName, createdById: currentUserId },
+    });
+    if (!partner) {
+      return NextResponse.json({ error: "Active partner not found" }, { status: 400 });
+    }
+
+    const amount = typeof body?.amount === "number" ? body.amount : parseFloat(String(body?.amount ?? ""));
+    const date = body?.date ? new Date(body.date) : new Date(NaN);
+    if (Number.isNaN(date.getTime())) throw new PublicError("Please enter the date the top-up was given.", 400);
+    const optionalNumber = (value: unknown) =>
+      value === undefined || value === null || value === "" ? undefined : typeof value === "number" ? value : parseFloat(String(value));
+
+    const result = await withAudit(ctx, async (tx) => {
+      await lockPartnerBalances(tx, currentUserId);
+      const loan = await tx.loan.findUnique({
+        where: { id },
+        include: {
+          borrower: { select: { name: true } },
+          repayments: { select: { period: true, amount: true, paymentType: true, paidDate: true, principalComponent: true } },
+        },
+      });
+      if (!loan || loan.createdById !== currentUserId) throw new PublicError("Loan not found", 404);
+      if (loan.nonRecoverableAt || loan.status === NON_RECOVERABLE) {
+        throw new PublicError("Loans with recovery history cannot be topped up. Use the recovery actions.", 409);
+      }
+      if (loan.status !== "Active") {
+        throw new PublicError(`Only active loans can be topped up (this loan is ${loan.status}). Record the extra money as a new loan.`, 409);
+      }
+      if (utcDay(date) < utcDay(loan.disbursementDate)) {
+        throw new PublicError("The top-up date cannot be before the disbursement date.", 400);
+      }
+
+      let plan;
+      try {
+        plan = planTopUp({
+          loan,
+          repayments: loan.repayments,
+          topUpAmount: amount,
+          interestRate: optionalNumber(body?.interestRate),
+          installmentAmount: optionalNumber(body?.installmentAmount),
+        });
+      } catch (error) {
+        if (error instanceof TopUpError) throw new PublicError(error.message, error.status);
+        throw error;
+      }
+
+      const label = `loan #${id} (${loan.borrower?.name ?? "borrower"})`;
+      const { entry, topUp } = await postLoanTopUp(tx, currentUserId, {
+        loanId: id, label, amount: round2(amount), date, partner: { id: partner.id, name: partner.name }, note,
+      });
+
+      const terms = {
+        ...loan,
+        amount: plan.newAmount,
+        remainingAmount: plan.newRemaining,
+        interestRate: plan.interestRate,
+        installmentAmount: plan.installmentAmount,
+      };
+      const { overdueAmount, missedPayments } = computeOverdueFromRepayments(terms, loan.repayments);
+      const nextPaymentDate = computeNextPaymentDate(terms);
+      const updated = await tx.loan.update({
+        where: { id },
+        data: {
+          amount: plan.newAmount,
+          remainingAmount: plan.newRemaining,
+          ...(plan.kind === "monthly" ? { interestRate: plan.interestRate } : {}),
+          installmentAmount: plan.installmentAmount,
+          overdueAmount,
+          missedPayments,
+          nextPaymentDate,
+        },
+        include: { borrower: true },
+      });
+      return { loan: updated, topUp, entry, plan };
+    });
+
+    return NextResponse.json({
+      loan: result.loan,
+      topUp: result.topUp,
+      plan: result.plan,
+      ledgerEntryIds: [result.entry.id],
+    }, { status: 201 });
+  } catch (error) {
+    return errorResponse(toPublicLedgerError(error), "Top up loan", "Failed to record the top-up");
   }
 }
 
@@ -1639,45 +1835,13 @@ async function deleteLoan(request: NextRequest, id: number, currentUserId: numbe
       let ambiguousDocumentChargeIds: number[] | null = null;
       const disbursement = existingLoan.transaction;
       if (disbursement && existingLoan.documentCharge > 0) {
+        const found = await findUnlinkedDocumentCharge(tx, currentUserId, { id, documentCharge: existingLoan.documentCharge, disbursement });
+        documentChargeTransaction = found.match;
+        ambiguousDocumentChargeIds = found.ambiguous;
         const linkedCharge = await tx.transaction.count({
           where: { createdById: currentUserId, loanId: id, type: TRANSACTION_TYPES_CONFIG.DOCUMENT_CHARGE },
         });
         if (linkedCharge === 0) {
-          const charge = existingLoan.documentCharge;
-          const amount = { gte: charge - 0.005, lte: charge + 0.005 };
-          const dayStart = new Date(`${disbursement.date.toISOString().slice(0, 10)}T00:00:00.000Z`);
-          const day = { gte: dayStart, lt: new Date(dayStart.getTime() + 24 * 60 * 60 * 1000) };
-          const entries = await tx.transaction.findMany({
-            where: {
-              type: TRANSACTION_TYPES_CONFIG.DOCUMENT_CHARGE, createdById: currentUserId, amount, date: day,
-              loanId: null, AND: [LIVE_ENTRY],
-            },
-            select: { id: true, amount: true, date: true, createdAt: true, to_partner_id: true, note: true },
-          });
-          if (entries.length > 0) {
-            const siblings = await tx.loan.findMany({
-              where: { createdById: currentUserId, documentCharge: amount, transaction: { is: { date: day } } },
-              select: {
-                id: true,
-                documentCharge: true,
-                borrower: { select: { name: true } },
-                transaction: { select: { date: true, createdAt: true, from_partner_id: true } },
-              },
-            });
-            const match = matchDocumentChargesToLoans(
-              siblings.map((l) => ({
-                id: l.id,
-                documentCharge: l.documentCharge,
-                borrowerName: l.borrower?.name ?? null,
-                disbursement: l.transaction
-                  ? { date: l.transaction.date, createdAt: l.transaction.createdAt, partnerId: l.transaction.from_partner_id }
-                  : null,
-              })),
-              entries.map((e) => ({ ...e, partnerId: e.to_partner_id }))
-            );
-            documentChargeTransaction = match.byLoan.get(id) ?? null;
-            ambiguousDocumentChargeIds = match.ambiguous.get(id) ?? null;
-          }
           if (!documentChargeTransaction && ambiguousDocumentChargeIds) {
             console.warn(`DOCUMENT_CHARGE for loan ${id} is ambiguous (candidates ${ambiguousDocumentChargeIds.join(', ')}): none reversed, clean up by hand`);
           } else if (!documentChargeTransaction) {
@@ -1801,7 +1965,7 @@ async function deleteRepayment(request: NextRequest, id: number, currentUserId: 
           // Get remaining repayments after deletion
           const remainingRepayments = await tx.repayment.findMany({
               where: { loanId },
-              select: { period: true, paymentType: true, amount: true, paidDate: true }
+              select: { period: true, paymentType: true, amount: true, paidDate: true, principalComponent: true }
           });
 
           // Count completed periods (excluding interest-only payments)
@@ -1812,7 +1976,26 @@ async function deleteRepayment(request: NextRequest, id: number, currentUserId: 
           ).size;
 
           let newRemainingAmount: number;
-          if (currentLoan.loanType === "Weekly") {
+          const topUps = await tx.loanTopUp.findMany({ where: { loanId }, select: { amount: true, date: true } });
+          if (topUps.length > 0) {
+              // A loan with top-ups: its amount grew part-way, so the from-scratch rules below (which
+              // spread the whole amount over every period) do not apply. Weekly: no interest, every
+              // payment is principal. Reducing balance: replay the history in date order. Monthly:
+              // give back the principal part of the deleted payment (its interest at the loan's
+              // current monthly interest; the interest before a top-up is not stored).
+              const kind = loanKind(currentLoan);
+              if (kind === "weekly") {
+                  newRemainingAmount = weeklyRemainingFromPayments(currentLoan.amount, remainingRepayments);
+              } else if (kind === "reducing") {
+                  const original = currentLoan.amount - topUps.reduce((sum, t) => sum + t.amount, 0);
+                  newRemainingAmount = reducingRemainingByReplay(original, currentLoan.interestPercentage || 0, topUps, remainingRepayments);
+              } else {
+                  const principalBack = repaymentToDelete.paymentType === "interestOnly"
+                      ? 0
+                      : Math.max(0, repaymentToDelete.amount - (currentLoan.interestRate || 0));
+                  newRemainingAmount = round2(Math.min(currentLoan.amount, currentLoan.remainingAmount + principalBack));
+              }
+          } else if (currentLoan.loanType === "Weekly") {
               // For weekly loans: remaining = original amount - (completed periods / (total periods - 1)) * original amount
               const progressRatio = completedPeriods / (currentLoan.duration - 1);
               const paidAmount = progressRatio * currentLoan.amount;

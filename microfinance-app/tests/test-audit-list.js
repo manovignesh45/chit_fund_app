@@ -225,6 +225,10 @@ test('headlines: ledger corrections (reversal, adjustment, top-up)', () => {
   assert.equal(fmt.describeEvent(ev(down)), 'adjusted Chit contribution on Contribution #44 by −₹500');
   const topUp = entry({ id: 460, type: 'LOAN_DISBURSEMENT', amount: 10000, entryKind: 'TOPUP', loanId: 57 });
   assert.equal(fmt.describeEvent(ev(topUp)), 'recorded a top-up on Loan #57 (Ravi K) — ₹10,000');
+  // A top-up done through the loan's Add top-up action (loan.topup): its Loan UPDATE headlines.
+  const topUpLoan = row({ action: 'loan.topup', tableName: 'Loan', recordId: 57, changedFields: ['amount', 'installmentAmount'],
+    oldData: { id: 57, amount: 30000 }, newData: { id: 57, amount: 40000 } });
+  assert.equal(fmt.describeEvent(ev(topUpLoan)), 'recorded a top-up on Loan #57 (Ravi K) — ₹10,000');
   // A normal entry and a deleted correction keep the generic wording.
   assert.equal(fmt.describeLedgerCorrection(entry({ id: 461, type: 'LOAN_REPAYMENT', amount: 2500, entryKind: null })), null);
   assert.equal(fmt.describeLedgerCorrection({ ...reversal, operation: 'DELETE', oldData: reversal.newData, newData: null }), null);

@@ -13,7 +13,8 @@ import { parseListParams, type SortTarget } from '../../../../lib/list/server';
 import { buildMeta, MAX_PAGE_SIZE } from '../../../../lib/list/types';
 import { PublicError, errorResponse } from '../../../../lib/apiError';
 import { auditContext } from '../../../../lib/audit/context';
-import { requireDeleteReason } from '../../../../lib/audit/reason';
+import { requireDeleteReason, requireEditReason } from '../../../../lib/audit/reason';
+import { correctRecordLedger, sameMoney, utcDay } from '../../../../lib/ledger/edits';
 import { setAuditContext, withAudit } from '../../../../lib/audit/withAudit';
 
 // Use ISR with a 5-minute revalidation period
@@ -1749,23 +1750,81 @@ async function updateContribution(request: NextRequest, id: number, currentUserI
     );
   }
 
-  // Update the contribution
-  const ctx = await auditContext(request, 'contribution.update');
-  const updatedContribution = await withAudit(ctx, (tx) => tx.contribution.update({
-    where: { id: parseInt(body.contributionId) },
-    data: {
-      ...(body.amount && { amount: parseFloat(body.amount) }),
-      ...(body.paidDate && { paidDate: new Date(body.paidDate) }),
-      ...(body.notes !== undefined && { notes: body.notes }),
-      ...(body.balancePaymentStatus !== undefined && { balancePaymentStatus: body.balancePaymentStatus }),
-      ...(body.balancePaymentDate !== undefined && { balancePaymentDate: body.balancePaymentDate ? new Date(body.balancePaymentDate) : null }),
-      ...(body.actualBalancePaymentDate !== undefined && { actualBalancePaymentDate: body.actualBalancePaymentDate ? new Date(body.actualBalancePaymentDate) : null }),
-      // If marking as paid, set balance to 0
-      ...(body.balancePaymentStatus === 'Paid' && { balance: 0 }),
-    },
-  }));
+  // Money fields follow the append-only ledger rule (lib/ledger/edits.ts): a changed amount or paid
+  // date needs a reason (decision D4) and posts ledger entries in the same audited transaction: an
+  // adjustment for the difference, or for a new date the original entry reversed and appended again.
+  let newAmount: number | undefined;
+  let newPaidDate: Date | undefined;
+  if (body.amount) {
+    const amount = parseFloat(body.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return NextResponse.json({ error: 'Please enter a valid amount' }, { status: 400 });
+    }
+    if (!sameMoney(amount, contribution.amount)) newAmount = amount;
+  }
+  if (body.paidDate) {
+    const date = new Date(body.paidDate);
+    if (Number.isNaN(date.getTime())) return NextResponse.json({ error: 'Please enter a valid paid date' }, { status: 400 });
+    if (utcDay(date) !== utcDay(contribution.paidDate)) newPaidDate = date;
+  }
 
-  return NextResponse.json(updatedContribution);
+  const ctx = await auditContext(request, 'contribution.update');
+  const moneyFields = [newAmount !== undefined && 'the contribution amount', newPaidDate && 'the paid date'].filter(Boolean) as string[];
+  if (moneyFields.length) {
+    const missingReason = requireEditReason(ctx, moneyFields.join(' and '));
+    if (missingReason) return missingReason;
+  }
+
+  // The outstanding balance follows a corrected amount: what the month expects (as when the
+  // contribution was recorded) minus what is now paid.
+  let balanceFields: { balance: number; balancePaymentStatus: string | null; actualBalancePaymentDate?: null } | null = null;
+  if (newAmount !== undefined && body.balancePaymentStatus === undefined) {
+    const expected = contribution.month === 1 && chitFund.firstMonthContribution ? chitFund.firstMonthContribution : chitFund.monthlyContribution;
+    const balance = Math.max(0, Math.round((expected - newAmount) * 100) / 100);
+    if (balance > 0) {
+      balanceFields = { balance, balancePaymentStatus: 'Pending', ...(contribution.balancePaymentStatus === 'Paid' ? { actualBalancePaymentDate: null } : {}) };
+    } else if ((contribution.balance || 0) > 0) {
+      balanceFields = { balance: 0, balancePaymentStatus: 'Paid' };
+    }
+  }
+
+  try {
+    const result = await withAudit(ctx, async (tx) => {
+      let ledger: { entries: { id: number }[]; transactionId: number | null } = { entries: [], transactionId: null };
+      if (moneyFields.length) {
+        const enteredBy = await resolveEnteredBy(tx, currentUserId, request.headers.get('x-active-partner'));
+        ledger = await correctRecordLedger(tx, currentUserId, {
+          label: `contribution #${contribution.id} (month ${contribution.month})`,
+          originalId: contribution.transactionId,
+          linked: { contributionId: contribution.id },
+          type: TRANSACTION_TYPES_CONFIG.CHIT_CONTRIBUTION,
+          partnerSide: 'to',
+          links: { contributionId: contribution.id },
+          amount: newAmount,
+          date: newPaidDate,
+        }, ctx.reason!.trim(), enteredBy);
+      }
+      const updated = await tx.contribution.update({
+        where: { id: contribution.id },
+        data: {
+          ...(newAmount !== undefined && { amount: newAmount }),
+          ...(newPaidDate && { paidDate: newPaidDate }),
+          ...(ledger.transactionId && { transactionId: ledger.transactionId }),
+          ...(balanceFields ?? {}),
+          ...(body.notes !== undefined && { notes: body.notes }),
+          ...(body.balancePaymentStatus !== undefined && { balancePaymentStatus: body.balancePaymentStatus }),
+          ...(body.balancePaymentDate !== undefined && { balancePaymentDate: body.balancePaymentDate ? new Date(body.balancePaymentDate) : null }),
+          ...(body.actualBalancePaymentDate !== undefined && { actualBalancePaymentDate: body.actualBalancePaymentDate ? new Date(body.actualBalancePaymentDate) : null }),
+          // If marking as paid, set balance to 0
+          ...(body.balancePaymentStatus === 'Paid' && { balance: 0 }),
+        },
+      });
+      return { updated, ledgerEntryIds: ledger.entries.map((e) => e.id) };
+    });
+    return NextResponse.json({ ...result.updated, ledgerEntryIds: result.ledgerEntryIds });
+  } catch (error) {
+    return errorResponse(toPublicLedgerError(error), 'Update contribution', 'Failed to update contribution');
+  }
 }
 
 // Handler for updating an auction
@@ -1834,39 +1893,79 @@ async function updateAuction(request: NextRequest, id: number, currentUserId: nu
     }
   }
 
+  // Money fields follow the append-only ledger rule (lib/ledger/edits.ts): a changed amount or date
+  // needs a reason (decision D4) and posts ledger entries in the same audited transaction.
+  let newAmount: number | undefined;
+  let newDate: Date | undefined;
+  if (body.amount) {
+    const amount = parseFloat(body.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return NextResponse.json({ error: 'Please enter a valid amount' }, { status: 400 });
+    }
+    if (!sameMoney(amount, auction.amount)) newAmount = amount;
+  }
+  if (body.date) {
+    const date = new Date(body.date);
+    if (Number.isNaN(date.getTime())) return NextResponse.json({ error: 'Please enter a valid date' }, { status: 400 });
+    if (utcDay(date) !== utcDay(auction.date)) newDate = date;
+  }
+
   // Update the auction (and the fund's next auction date) in one audited transaction.
   const ctx = await auditContext(request, 'auction.update');
-  const updatedAuction = await withAudit(ctx, async (tx) => {
-    const updated = await tx.auction.update({
-      where: { id: parseInt(body.auctionId) },
-      data: {
-        ...(body.winnerId && { winnerId: parseInt(body.winnerId) }),
-        ...(body.amount && { amount: parseFloat(body.amount) }),
-        ...(body.date && { date: new Date(body.date) }),
-        ...(body.notes !== undefined && { notes: body.notes }),
-      },
-      include: {
-        winner: {
-          include: {
-            globalMember: true,
+  const moneyFields = [newAmount !== undefined && 'the auction amount', newDate && 'the auction date'].filter(Boolean) as string[];
+  if (moneyFields.length) {
+    const missingReason = requireEditReason(ctx, moneyFields.join(' and '));
+    if (missingReason) return missingReason;
+  }
+  try {
+    const result = await withAudit(ctx, async (tx) => {
+      let ledger: { entries: { id: number }[]; transactionId: number | null } = { entries: [], transactionId: null };
+      if (moneyFields.length) {
+        const enteredBy = await resolveEnteredBy(tx, currentUserId, request.headers.get('x-active-partner'));
+        ledger = await correctRecordLedger(tx, currentUserId, {
+          label: `auction #${auction.id} (month ${auction.month})`,
+          originalId: auction.transactionId,
+          linked: { auctionId: auction.id },
+          type: TRANSACTION_TYPES_CONFIG.AUCTION_PAYOUT,
+          partnerSide: 'from',
+          links: { auctionId: auction.id },
+          amount: newAmount,
+          date: newDate,
+        }, ctx.reason!.trim(), enteredBy);
+      }
+      const updated = await tx.auction.update({
+        where: { id: auction.id },
+        data: {
+          ...(body.winnerId && { winnerId: parseInt(body.winnerId) }),
+          ...(newAmount !== undefined && { amount: newAmount }),
+          ...(newDate && { date: newDate }),
+          ...(ledger.transactionId && { transactionId: ledger.transactionId }),
+          ...(body.notes !== undefined && { notes: body.notes }),
+        },
+        include: {
+          winner: {
+            include: {
+              globalMember: true,
+            },
           },
         },
-      },
-    });
-
-    // If next auction date is provided, update the chit fund
-    if (body.nextAuctionDate) {
-      await tx.chitFund.update({
-        where: { id },
-        data: {
-          nextAuctionDate: new Date(body.nextAuctionDate),
-        },
       });
-    }
-    return updated;
-  });
 
-  return NextResponse.json(updatedAuction);
+      // If next auction date is provided, update the chit fund
+      if (body.nextAuctionDate) {
+        await tx.chitFund.update({
+          where: { id },
+          data: {
+            nextAuctionDate: new Date(body.nextAuctionDate),
+          },
+        });
+      }
+      return { updated, ledgerEntryIds: ledger.entries.map((e) => e.id) };
+    });
+    return NextResponse.json({ ...result.updated, ledgerEntryIds: result.ledgerEntryIds });
+  } catch (error) {
+    return errorResponse(toPublicLedgerError(error), 'Update auction', 'Failed to update auction');
+  }
 }
 
 // Handler for deleting a chit fund

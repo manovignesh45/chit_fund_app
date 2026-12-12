@@ -18,3 +18,22 @@ export function requireDeleteReason(ctx: Pick<AuditContext, 'reason'>): NextResp
   if (reason.length >= DELETE_REASON_MIN) return null;
   return NextResponse.json({ error: DELETE_REASON_REQUIRED_MESSAGE }, { status: 400 });
 }
+
+/** Shortest reason accepted when changing a money field (amount, document charge, a date that moves ledger entries). */
+export const EDIT_REASON_MIN = DELETE_REASON_MIN;
+
+export const editReasonRequiredMessage = (what = 'this amount') =>
+  `Please enter a reason for changing ${what} (at least ${EDIT_REASON_MIN} characters).`;
+
+/**
+ * Money-field edits must say why (ledger plan decision D4): a changed loan amount, document charge
+ * or disbursement date, a changed contribution or auction amount or date, and a loan top-up. Same
+ * source as delete reasons (`x-audit-reason` header or `?reason=`, see resolveReason). Returns a 400
+ * response when the reason is missing or too short, otherwise null. Call it once the request is
+ * known to change a money field, before any write. Edits of other fields need no reason.
+ */
+export function requireEditReason(ctx: Pick<AuditContext, 'reason'>, what?: string): NextResponse | null {
+  const reason = ctx.reason?.trim() ?? '';
+  if (reason.length >= EDIT_REASON_MIN) return null;
+  return NextResponse.json({ error: editReasonRequiredMessage(what) }, { status: 400 });
+}

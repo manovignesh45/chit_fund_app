@@ -61,8 +61,6 @@ const GLOBAL_NAMES = ['prisma', 'prismaAny'];
  * function must have no callers outside other dead functions.
  */
 const ALLOWLIST = [
-  { file: 'lib/ledger/index.ts', fn: 'appendEntry', writes: ['transaction.create'],
-    reason: 'TEMPORARY (ledger plan Phase 2): every call site of appendEntry / reverseEntry / reverseEntries is covered now (routes, lib/ledger/deletes.ts, lib/loanRecoveryService.ts); only postAdjustment has no callers yet, which fails rule 3. appendEntry also refuses to run without audit context at runtime (assertAuditContext). Remove this entry once Phase 3 calls postAdjustment from covered transactions' },
   { file: 'lib/timeUtils.ts', fn: 'recalculateCurrentMonths', writes: ['chitFund.update', 'loan.update'], noise: ['currentMonth'],
     reason: 'derived currentMonth, rewritten during reads; a noise column on ChitFund and Loan (trigger logs nothing)' },
   { file: 'lib/balanceCalculator.ts', fn: 'recalculateBalancesAfterDeletion', writes: ['transaction.update'], noise: ['partnerBalance', 'totalBalance'],
