@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '../../../../../lib/prisma';
 import { getCurrentUserId, getActorUserId, getLinkedPartnerId } from '../../../../../lib/auth';
-import { changeLoanRecovery, collectionPreview } from '../../../../../lib/loanRecoveryService';
+import { changeLoanRecovery, collectionPreview, recoveryAuditAction } from '../../../../../lib/loanRecoveryService';
+import { auditContext } from '../../../../../lib/audit/context';
 import { RecoveryError } from '../../../../../lib/loanRecovery';
 
 export const dynamic = 'force-dynamic';
@@ -30,9 +31,13 @@ export async function POST(request: NextRequest, { params }: Params) {
   try {
     const body = await request.json();
     if (!body || typeof body !== 'object') throw new RecoveryError('Invalid request');
+    // The recovery reason the user typed doubles as the audit reason.
+    const audit = await auditContext(request, recoveryAuditAction(body.action), {
+      reason: typeof body.reason === 'string' ? body.reason : null,
+    });
     const result = await changeLoanRecovery(prisma, {
       ownerId, actorId, linkedPartnerId: await getLinkedPartnerId(request),
-      entryPartnerName: request.headers.get('x-active-partner') || 'Me',
+      entryPartnerName: request.headers.get('x-active-partner') || 'Me', audit,
     }, id, body);
     return NextResponse.json(result);
   } catch (error) {
