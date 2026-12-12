@@ -1,5 +1,7 @@
 import { computeLoanDuePeriods, getLoanDueDate, summarizePeriods } from './duesTracker';
-import { calculateTransactionBalance, getCurrentPartnerBalance, getCurrentTotalBalance } from './balanceCalculator';
+import { appendEntry, lockPartnerBalances } from './ledger';
+import { PublicError } from './apiError';
+import { resolveEnteredBy, reverseRecordEntries, toPublicLedgerError } from './ledger/deletes';
 import { NON_RECOVERABLE, RecoveryError, money, requiredReason, recoveryAllocation, roundMoney } from './loanRecovery';
 import type { AuditContext } from './audit/context';
 import { setAuditContext } from './audit/withAudit';
@@ -11,26 +13,8 @@ export function recoveryAuditAction(action: unknown): string {
   return (RECOVERY_ACTIONS as readonly unknown[]).includes(action) ? `loan.recovery.${action}` : 'loan.recovery';
 }
 
-// Running balances in this app follow entry order, including backdated receipts.
-// Reversals remove the erroneous cash entry and replay the ledger atomically.
-export async function replayBalances(tx: any, ownerId: number) {
-  const transactions = await tx.transaction.findMany({ where: { createdById: ownerId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
-  const balances = new Map<number, number>();
-  let total = 0;
-  for (const transaction of transactions) {
-    const primary = transaction.to_partner_id || transaction.from_partner_id;
-    const updated = calculateTransactionBalance(transaction, primary, balances.get(primary) || 0, total);
-    for (const partnerId of new Set<number>([transaction.from_partner_id, transaction.to_partner_id].filter(Boolean))) {
-      balances.set(partnerId, calculateTransactionBalance(transaction, partnerId, balances.get(partnerId) || 0, total).partnerBalance);
-    }
-    total = updated.totalBalance;
-    // Entries before the removed receipt keep their balances; only write the rows that actually change.
-    const partnerBalance = balances.get(primary) || 0;
-    if (transaction.partnerBalance !== partnerBalance || transaction.totalBalance !== total) {
-      await tx.transaction.update({ where: { id: transaction.id }, data: { partnerBalance, totalBalance: total } });
-    }
-  }
-}
+// Running balances in this app follow entry order, including backdated receipts. Receipts and their
+// reversals are appended by lib/ledger, so no running balance ever needs a replay here.
 
 export function collectionPreview(loan: any, asOf = new Date()) {
   const end = new Date(asOf);
@@ -42,10 +26,11 @@ export function collectionPreview(loan: any, asOf = new Date()) {
 
 /**
  * All state, audit, repayment and cash changes commit together. db is also injectable for integration tests.
- * context.audit (from auditContext in the route) attributes the transaction's row changes in the audit log.
+ * context.audit (from auditContext in the route) attributes the transaction's row changes in the audit log;
+ * it is required, because cash entries are written through lib/ledger, which refuses to run without it.
  */
 export async function changeLoanRecovery(db: any, context: {
-  ownerId: number; actorId: number; linkedPartnerId: number | null; entryPartnerName: string; audit?: AuditContext;
+  ownerId: number; actorId: number; linkedPartnerId: number | null; entryPartnerName: string; audit: AuditContext;
 }, loanId: number, body: any) {
   const { ownerId, actorId, linkedPartnerId, entryPartnerName, audit } = context;
   const reason = requiredReason(body.reason);
@@ -58,8 +43,8 @@ export async function changeLoanRecovery(db: any, context: {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       return await db.$transaction(async (tx: any) => {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('partner-balance'), ${ownerId}::integer)`;
-        if (audit) await setAuditContext(tx, audit);
+        await lockPartnerBalances(tx, ownerId);
+        await setAuditContext(tx, audit);
         const loan = await tx.loan.findFirst({ where: { id: loanId, createdById: ownerId }, include: { repayments: true, borrower: true } });
         if (!loan) throw new RecoveryError('Loan not found', 404);
         const previous = await tx.loanRecoveryEvent.findUnique({ where: { loanId_requestId: { loanId, requestId: body.requestId } } });
@@ -121,11 +106,16 @@ export async function changeLoanRecovery(db: any, context: {
               details = { reversedRepaymentId: original.id, transactionId: original.transactionId,
                 amountReversed: original.amount, principalReversed: original.principalComponent, interestReversed: original.interestComponent,
                 originalPaidDate: new Date(original.paidDate).toISOString(), originalNotes: original.notes };
+              // The receipt's cash entry is not deleted (append-only ledger): it gets a reversal,
+              // dated like the receipt, then the receipt itself goes.
+              const enteredBy = linkedPartnerId
+                ? (await tx.partner.findFirst({ where: { id: linkedPartnerId, createdById: ownerId }, select: { name: true } }))?.name
+                : await resolveEnteredBy(tx, ownerId, entryPartnerName);
+              const reversals = await reverseRecordEntries(tx, ownerId, {
+                ids: [original.transactionId], label: `recovery receipt #${original.id}`,
+              }, reason, { enteredBy });
+              if (reversals.length) details.reversalTransactionId = reversals[0].id;
               await tx.repayment.delete({ where: { id: original.id } });
-              if (original.transactionId) {
-                await tx.transaction.delete({ where: { id: original.transactionId } });
-                await replayBalances(tx, ownerId);
-              }
             } else {
               const principal = money(body.principal, 'Principal received');
               const interest = money(body.interest, 'Interest received');
@@ -162,23 +152,23 @@ export async function changeLoanRecovery(db: any, context: {
               const collector = await tx.partner.findFirst({ where: { id: receipt.collectorId, createdById: ownerId, ...(body.action !== 'reverse' ? { isActive: true } : {}) } });
               const entryPartner = await tx.partner.findFirst({ where: { createdById: ownerId, isActive: true, ...(linkedPartnerId ? { id: linkedPartnerId } : { name: entryPartnerName }) } });
               if (!collector || !entryPartner) throw new RecoveryError('Collector and data entry partner must belong to your business');
-              const partnerBalance = await getCurrentPartnerBalance(collector.id, ownerId, undefined, tx);
-              const totalBalance = await getCurrentTotalBalance(ownerId, undefined, tx);
-              const balance = calculateTransactionBalance({ type: 'LOAN_REPAYMENT', amount: receipt.amount, to_partner_id: collector.id }, collector.id, partnerBalance, totalBalance);
-              const transaction = await tx.transaction.create({
-                data: {
-                  type: 'LOAN_REPAYMENT', amount: receipt.amount, date: receipt.paidDate,
-                  note: `${body.action === 'reverse' ? 'Recovery reversal' : 'Offline recovery'} · Loan #${loanId} · ${loan.borrower.name}: ${reason}`,
-                  action_performer: collector.name, entered_by: entryPartner.name, createdById: ownerId,
-                  to_partner_id: collector.id, ...balance,
-                  repayment: { create: {
-                    loanId, amount: receipt.amount, paidDate: receipt.paidDate, period: 0, paymentType: receipt.paymentType,
-                    principalComponent: receipt.principal, interestComponent: receipt.interest, notes: reason,
-                    collected_by_id: collector.id, entered_by_id: entryPartner.id, createdById: ownerId,
-                  } },
-                }, include: { repayment: true },
+              // The cash entry (appended by lib/ledger with its running balances, linked to the loan),
+              // then the receipt pointing at it.
+              const transaction = await appendEntry(tx, ownerId, {
+                type: 'LOAN_REPAYMENT', amount: receipt.amount, date: receipt.paidDate,
+                note: `Offline recovery · Loan #${loanId} · ${loan.borrower.name}: ${reason}`,
+                toPartnerId: collector.id, fromPartnerName: null, toPartnerName: null,
+                actionPerformer: collector.name, enteredBy: entryPartner.name, loanId,
               });
-              details = { ...details, repaymentId: transaction.repayment.id, transactionId: transaction.id, amountReceived: receipt.amount, principalReceived: receipt.principal, interestReceived: receipt.interest, collector: collector.name, paidDate: receipt.paidDate.toISOString() };
+              const repayment = await tx.repayment.create({
+                data: {
+                  loanId, amount: receipt.amount, paidDate: receipt.paidDate, period: 0, paymentType: receipt.paymentType,
+                  principalComponent: receipt.principal, interestComponent: receipt.interest, notes: reason,
+                  collected_by_id: collector.id, entered_by_id: entryPartner.id, createdById: ownerId,
+                  transactionId: transaction.id,
+                },
+              });
+              details = { ...details, repaymentId: repayment.id, transactionId: transaction.id, amountReceived: receipt.amount, principalReceived: receipt.principal, interestReceived: receipt.interest, collector: collector.name, paidDate: receipt.paidDate.toISOString() };
             }
             changes = { ...changes, nextPaymentDate: null, overdueAmount: 0, missedPayments: 0 };
           }
@@ -189,7 +179,10 @@ export async function changeLoanRecovery(db: any, context: {
       }, { isolationLevel: 'Serializable', timeout: 15000 });
     } catch (error: any) {
       if ((error.code === 'P2034' || error.code === 'P2002') && attempt < 2) continue;
-      throw error;
+      // The recovery route answers RecoveryError with its message; ledger refusals become one.
+      const mapped = toPublicLedgerError(error);
+      if (mapped instanceof PublicError) throw new RecoveryError(mapped.message, mapped.status);
+      throw mapped;
     }
   }
 }

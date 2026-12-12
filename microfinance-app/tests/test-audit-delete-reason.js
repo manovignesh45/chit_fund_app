@@ -7,8 +7,8 @@
 //     record and the ledger are unchanged, and no AuditLog row is written;
 //   - with a reason: success, and every AuditLog row of the call carries exactly that reason.
 // A non-ASCII reason sent percent-encoded in the header round-trips unchanged.
-// Also: delete-auction recalculates running balances only AFTER its transaction has committed
-// (as delete-contribution does), and the balances come out the same as a full replay.
+// Also: delete-auction posts a reversal of the payout entry (append-only ledger) and runs no balance
+// replay at all; the earlier rows keep their stored balances and a full replay changes nothing.
 // Integration only. It exclusively targets the disposable local PostgreSQL instance below and
 // builds fixtures with the raw client, so tests/run-audit-suite.sh runs it after
 // test-audit-no-db-source.js. It never uses the application DATABASE_URL.
@@ -39,9 +39,8 @@ const prisma = require('../lib/prisma').default;
 const { clearActorNameCache } = require('../lib/audit/context');
 const { DELETE_REASON_REQUIRED_MESSAGE } = require('../lib/audit/reason');
 
-// Observe the post-delete balance replay: when it starts, a separate connection (the shared
-// client) must already see the deletion, i.e. the delete transaction has committed.
-const replayProbe = { auctionId: null, seen: [] };
+// Observe balance replays: deletes post reversals now, so none may run.
+const replayProbe = { calls: 0 };
 function loadRoutes() {
   const originalLoad = Module._load;
   try {
@@ -51,9 +50,7 @@ function loadRoutes() {
         return {
           ...loaded,
           recalculateBalancesAfterDeletion: async (...args) => {
-            if (replayProbe.auctionId !== null) {
-              replayProbe.seen.push(await prisma.auction.count({ where: { id: replayProbe.auctionId } }));
-            }
+            replayProbe.calls += 1;
             return loaded.recalculateBalancesAfterDeletion(...args);
           },
         };
@@ -296,7 +293,7 @@ test('the 10 money-record deletes require a reason (400, nothing written) and st
   });
 });
 
-test('delete-auction: balances are recalculated after the delete commits, and match a full replay', async () => {
+test('delete-auction: posts a reversal, replays nothing, and the balances match a full replay', async () => {
   const org = await setupOrg('auction');
   const { owner, req, call, ledger } = org;
   const fund = await prisma.chitFund.create({ data: { name: `Replay Fund ${tag}`, totalAmount: 30000, monthlyContribution: 10000, duration: 3, membersCount: 3, startDate: new Date('2026-01-01'), createdById: owner.id } });
@@ -312,7 +309,7 @@ test('delete-auction: balances are recalculated after the delete commits, and ma
     return res.json;
   };
 
-  // Ledger: contributions before and after the auction, so the replay has later entries to fix.
+  // Ledger: contributions before and after the auction (the old delete had to replay the later ones).
   for (const m of members) await post('add-contribution', { memberId: m.id, month: 1, amount: 10000, paidDate: '2026-01-10' });
   const auction = await post('add-auction', { winnerId: members[0].id, month: 1, amount: 27000, date: '2026-01-20' });
   for (const m of members) await post('add-contribution', { memberId: m.id, month: 2, amount: 10000, paidDate: '2026-02-10' });
@@ -321,35 +318,28 @@ test('delete-auction: balances are recalculated after the delete commits, and ma
   assert.ok(payout, 'the auction has a payout entry');
   assert.equal(before.at(-1).totalBalance, 60000 - payout.amount, 'before: running balance includes the payout');
 
-  replayProbe.auctionId = auction.id;
-  replayProbe.seen = [];
-  let res;
-  try {
-    res = await call(() => routes.chits.DELETE(req(url('delete-auction'), { method: 'DELETE', body: { auctionId: auction.id }, headers: { 'x-audit-reason': encodeURIComponent('Wrong winner recorded') } })));
-  } finally { replayProbe.auctionId = null; }
+  replayProbe.calls = 0;
+  const res = await call(() => routes.chits.DELETE(req(url('delete-auction'), { method: 'DELETE', body: { auctionId: auction.id }, headers: { 'x-audit-reason': encodeURIComponent('Wrong winner recorded') } })));
   assert.equal(res.status, 200, JSON.stringify(res.json));
-  assert.deepEqual(replayProbe.seen, [0], 'the replay ran once, after the delete was committed (visible to another connection)');
+  assert.deepEqual(res.json, { success: true, reversedTransactionIds: [payout.id] });
+  assert.equal(replayProbe.calls, 0, 'no balance replay');
   assert.equal(await prisma.auction.count({ where: { id: auction.id } }), 0);
-  assert.equal(await prisma.transaction.count({ where: { id: payout.id } }), 0);
 
-  // Running balances: every later entry no longer counts the payout.
+  // The payout stays; its reversal is appended last and brings the running balance back.
   const afterDelete = await ledger();
-  assert.equal(afterDelete.length, before.length - 1);
-  let running = 0;
-  const ordered = await prisma.transaction.findMany({ where: { createdById: owner.id }, orderBy: [{ date: 'asc' }, { createdAt: 'asc' }], select: { id: true, amount: true, totalBalance: true, partnerBalance: true } });
-  for (const entry of ordered) {
-    running += entry.amount;
-    assert.equal(entry.totalBalance, running, `entry ${entry.id}: running total`);
-    assert.equal(entry.partnerBalance, running, `entry ${entry.id}: partner running total`);
-  }
-  assert.equal(running, 60000);
-  for (const entry of afterDelete) {
-    const old = before.find(b => b.id === entry.id);
-    const delta = old.totalBalance - entry.totalBalance;
-    assert.ok(delta === 0 || delta === -payout.amount, `entry ${entry.id}: only the payout is taken out`);
-  }
+  assert.equal(afterDelete.length, before.length + 1);
+  assert.deepEqual(afterDelete.slice(0, before.length), before, 'earlier rows keep their stored balances');
+  const reversal = await prisma.transaction.findFirst({ where: { reversesId: payout.id } });
+  assert.equal(reversal.amount, -payout.amount);
+  assert.equal(reversal.type, 'AUCTION_PAYOUT');
+  assert.equal(reversal.entryKind, 'REVERSAL');
+  assert.equal(reversal.date.getTime(), payout.date.getTime(), 'dated like the original (decision D1)');
+  assert.equal(afterDelete.at(-1).id, reversal.id);
+  assert.equal(reversal.totalBalance, 60000);
+  assert.equal(reversal.partnerBalance, 60000);
+  assert.ok(res.rows.some(r => r.tableName === 'Transaction' && r.operation === 'INSERT' && r.reason === 'Wrong winner recorded'));
 
-  // A full replay of the ledger changes nothing: the post-commit replay left the same balances.
+  // A full replay of the ledger changes nothing.
   const replay = await call(() => routes.recalculate.POST(req('/api/recalculate-balances', { method: 'POST' })));
   assert.equal(replay.status, 200, JSON.stringify(replay.json));
   assert.deepEqual(await ledger(), afterDelete);

@@ -132,11 +132,15 @@ test('audit wiring: loans, recovery, transactions, classify, recalculate-balance
       assert.equal(res.status, 201);
       loan1 = json;
       const app = expectApp(rows, { action: 'loan.create', who: ADMIN,
-        tables: ['GlobalMember:INSERT', 'Transaction:INSERT', 'Transaction:INSERT', 'Loan:INSERT'] });
+        tables: ['GlobalMember:INSERT', 'Loan:INSERT', 'Transaction:INSERT', 'Transaction:INSERT', 'Loan:UPDATE'] });
       assert.equal(new Set(app.map(r => String(r.txId))).size, 1, 'borrower, ledger entries and loan commit together');
+      // The loan is written first, then its entries (linked by loanId), then its 1:1 link to the disbursement.
+      assert.deepEqual(app.find(r => r.tableName === 'Loan' && r.operation === 'UPDATE').changedFields, ['transactionId']);
       // Business result unchanged: gross disbursement then the charge kept back.
       const ledger = await prisma.transaction.findMany({ where: { createdById: owner.id }, orderBy: { id: 'asc' } });
       assert.deepEqual(ledger.map(r => [r.type, r.amount, r.partnerBalance]), [['LOAN_DISBURSEMENT', 10000, -10000], ['DOCUMENT_CHARGE', 500, -9500]]);
+      assert.deepEqual(ledger.map(r => r.loanId), [loan1.id, loan1.id], 'both entries linked to the loan');
+      assert.equal(loan1.transactionId, ledger[0].id);
       assert.equal(app.find(r => r.tableName === 'Loan').newData.remainingAmount, 10000);
     });
 
@@ -147,7 +151,7 @@ test('audit wiring: loans, recovery, transactions, classify, recalculate-balance
       assert.equal(res.status, 201);
       loan2 = json;
       assert.equal(loan2.borrowerId, loan1.borrowerId);
-      expectApp(rows, { action: 'loan.create', who: PARTNER, tables: ['Transaction:INSERT', 'Loan:INSERT'] });
+      expectApp(rows, { action: 'loan.create', who: PARTNER, tables: ['Loan:INSERT', 'Transaction:INSERT', 'Loan:UPDATE'] });
     });
 
     // ---- repayment.create (partner login) ----
@@ -161,22 +165,28 @@ test('audit wiring: loans, recovery, transactions, classify, recalculate-balance
       assert.equal(new Set(app.map(r => String(r.txId))).size, 1);
       assert.ok(app.find(r => r.tableName === 'Loan').changedFields.includes('remainingAmount'));
       assert.equal((await prisma.loan.findUnique({ where: { id: loan2.id } })).remainingAmount, 8000, 'monthly: 2500 - 500 interest off the principal');
+      const repaymentRow = await prisma.repayment.findUnique({ where: { id: repaymentId }, include: { transaction: true } });
+      assert.equal(repaymentRow.transaction.loanId, loan2.id, 'the repayment entry is linked to the loan');
     });
 
     // ---- repayment.delete (admin, with a reason header) ----
     await t.test('repayment.delete (admin, reason from x-audit-reason)', async () => {
       const repayment = await prisma.repayment.findUnique({ where: { id: repaymentId } });
-      const { res, rows } = await call(() => routes.loans.DELETE(req(ADMIN, `/api/loans/consolidated?action=delete-repayment&id=${loan2.id}`, {
+      const { res, json, rows } = await call(() => routes.loans.DELETE(req(ADMIN, `/api/loans/consolidated?action=delete-repayment&id=${loan2.id}`, {
         method: 'DELETE', body: { repaymentId }, headers: { 'x-audit-reason': encodeURIComponent('duplicate entry') } })));
       assert.equal(res.status, 200);
-      // Deleting the ledger entry first nulls Repayment.transactionId (FK ON DELETE SET NULL): logged too.
+      assert.deepEqual(json.reversedTransactionIds, [repayment.transactionId]);
+      // The ledger entry is not deleted: its reversal is appended, then the repayment goes.
       const app = expectApp(rows, { action: 'repayment.delete', who: ADMIN, reason: 'duplicate entry',
-        tables: ['Transaction:DELETE', 'Repayment:UPDATE', 'Repayment:DELETE', 'Loan:UPDATE'] });
+        tables: ['Transaction:INSERT', 'Repayment:DELETE', 'Loan:UPDATE'] });
       assert.equal(new Set(app.map(r => String(r.txId))).size, 1);
       const deleted = app.find(r => r.tableName === 'Repayment' && r.operation === 'DELETE');
       assert.equal(deleted.recordId, repaymentId);
       assert.deepEqual(Object.keys(deleted.oldData).sort(), Object.keys(JSON.parse(JSON.stringify(repayment))).sort(), 'full old row kept');
-      assert.equal(app.find(r => r.tableName === 'Transaction').oldData.amount, 2500);
+      const reversal = app.find(r => r.tableName === 'Transaction').newData;
+      assert.equal(reversal.amount, -2500);
+      assert.equal(reversal.reversesId, repayment.transactionId);
+      assert.equal(reversal.entryKind, 'REVERSAL');
       assert.equal(deleted.oldData.amount, 2500);
       assert.equal(deleted.newData, null);
       assert.equal((await prisma.loan.findUnique({ where: { id: loan2.id } })).remainingAmount, 10000);
@@ -200,18 +210,22 @@ test('audit wiring: loans, recovery, transactions, classify, recalculate-balance
       // A stored schedule row, written with system context so it is not mistaken for an unwired write.
       await withAudit(systemContext('test.setup', owner.id), (tx) => tx.paymentSchedule.create({ data: { loanId: loan1.id, period: 1, dueDate: new Date(), amount: 2500 } }));
       const before = await prisma.loan.findUnique({ where: { id: loan1.id } });
-      const { res, rows } = await call(() => routes.loans.DELETE(req(ADMIN, `/api/loans/consolidated?action=delete&id=${loan1.id}&reason=${encodeURIComponent('Entered by mistake')}`, { method: 'DELETE' })));
+      const { res, json, rows } = await call(() => routes.loans.DELETE(req(ADMIN, `/api/loans/consolidated?action=delete&id=${loan1.id}&reason=${encodeURIComponent('Entered by mistake')}`, { method: 'DELETE' })));
       assert.equal(res.status, 200);
-      // Deleting the disbursement entry first nulls Loan.transactionId (FK ON DELETE SET NULL): logged too.
+      // Both entries get reversals (appended); deleting the loan then sets the loanId link of the
+      // two originals and the two reversals to NULL (FK ON DELETE SET NULL), which is logged too.
       const app = expectApp(rows, { action: 'loan.delete', who: ADMIN, reason: 'Entered by mistake',
-        tables: ['Transaction:DELETE', 'Transaction:DELETE', 'Loan:UPDATE', 'PaymentSchedule:DELETE', 'Loan:DELETE'] });
+        tables: ['Transaction:INSERT', 'Transaction:INSERT', ...Array(4).fill('Transaction:UPDATE'), 'PaymentSchedule:DELETE', 'Loan:DELETE'] });
+      assert.equal(json.reversedTransactionIds.length, 2);
       assert.equal(new Set(app.map(r => String(r.txId))).size, 1, 'one txId for the loan and its cascaded rows');
       const loanRow = app.find(r => r.tableName === 'Loan' && r.operation === 'DELETE');
       assert.deepEqual(Object.keys(loanRow.oldData).sort(), Object.keys(JSON.parse(JSON.stringify(before))).sort(), 'full old loan row');
       assert.equal(loanRow.oldData.amount, 10000);
       assert.equal(loanRow.oldData.borrowerId, loan1.borrowerId);
-      assert.equal(app.find(r => r.tableName === 'Loan' && r.operation === 'UPDATE').oldData.amount, 10000, 'full row on the FK update too');
-      assert.deepEqual(app.filter(r => r.tableName === 'Transaction').map(r => r.oldData.type).sort(), ['DOCUMENT_CHARGE', 'LOAN_DISBURSEMENT']);
+      const inserted = app.filter(r => r.tableName === 'Transaction' && r.operation === 'INSERT').map(r => r.newData);
+      assert.deepEqual(inserted.map(r => [r.type, r.amount]).sort(), [['DOCUMENT_CHARGE', -500], ['LOAN_DISBURSEMENT', -10000]]);
+      assert.deepEqual(inserted.map(r => r.reversesId).sort(), [...json.reversedTransactionIds].sort());
+      for (const r of app.filter(r => r.tableName === 'Transaction' && r.operation === 'UPDATE')) assert.deepEqual(r.changedFields, ['loanId']);
       assert.equal(app.find(r => r.tableName === 'PaymentSchedule').oldData.loanId, loan1.id);
       assert.equal(await prisma.loan.count({ where: { id: loan1.id } }), 0);
     });
@@ -236,8 +250,11 @@ test('audit wiring: loans, recovery, transactions, classify, recalculate-balance
       assert.equal(reverse.res.status, 200);
       assert.equal(reverse.json.loan.remainingAmount, 10000);
       const reversed = expectApp(reverse.rows, { action: 'loan.recovery.reverse', who: ADMIN, reason: 'Wrong loan',
-        tables: ['Repayment:DELETE', 'Transaction:DELETE', 'Loan:UPDATE', 'LoanRecoveryEvent:INSERT'] });
+        tables: ['Transaction:INSERT', 'Repayment:DELETE', 'Loan:UPDATE', 'LoanRecoveryEvent:INSERT'] });
       assert.equal(new Set(reversed.map(r => String(r.txId))).size, 1);
+      const reversalRow = reversed.find(r => r.tableName === 'Transaction').newData;
+      assert.equal(reversalRow.amount, -1000);
+      assert.equal(reversalRow.reversesId, reversed.find(r => r.tableName === 'Repayment').oldData.transactionId);
       assert.equal(reversed.find(r => r.tableName === 'Repayment').oldData.amount, 1000);
     });
 

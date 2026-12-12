@@ -346,7 +346,7 @@ if (integration) test('database: append, reverse, adjust, audit and backfill', a
       await assertNoDrift('after restoring entry order');
     });
 
-    await t.test('migration backfill links loans, contributions, auctions and unambiguous document charges', async () => {
+    await t.test('migration backfill links loans, repayments, contributions, auctions and unambiguous document charges', async () => {
       const raw = (data) => db.transaction.create({ data: { action_performer: 'seed', entered_by: 'seed', createdById: owner.id, ...data } });
       const day = new Date('2026-09-01T00:00:00.000Z');
       const t0 = new Date('2026-09-01T10:00:00.000Z');
@@ -381,6 +381,12 @@ if (integration) test('database: append, reverse, adjust, audit and backfill', a
       const at1 = await raw({ type: 'AUCTION_PAYOUT', amount: 80000, date: day, from_partner_id: B.id });
       const auction = await db.auction.create({ data: { chitFundId: fund.id, month: 1, date: day, winnerId: member.id, amount: 80000, transactionId: at1.id } });
 
+      // 6. Repayments (Phase 2): Repayment.transactionId -> Repayment.loanId, whatever the entry type.
+      const rt = await raw({ type: 'LOAN_REPAYMENT', amount: 2500, date: day, to_partner_id: A.id });
+      const rp = await db.repayment.create({ data: { loanId: l1.id, amount: 2500, paidDate: day, period: 1, paymentType: 'REGULAR', createdById: owner.id, transactionId: rt.id } });
+      const rtLegacy = await raw({ type: 'loan_repaid', amount: 900, date: day, to_partner_id: A.id });
+      await db.repayment.create({ data: { loanId: l4.id, amount: 900, paidDate: day, period: 1, paymentType: 'REGULAR', createdById: owner.id, transactionId: rtLegacy.id } });
+
       const extras = migrationSql.slice(migrationSql.indexOf(MARKER));
       const psql = fs.existsSync('/usr/lib/postgresql/14/bin/psql') ? '/usr/lib/postgresql/14/bin/psql' : 'psql';
       const apply = () => {
@@ -404,6 +410,8 @@ if (integration) test('database: append, reverse, adjust, audit and backfill', a
       assert.equal((await link(ct.id)).contributionId, contribution.id, 'contribution from Contribution.transactionId');
       assert.equal((await link(bt.id)).contributionId, contribution.id, 'balance payment from balanceContributionId');
       assert.equal((await link(at1.id)).auctionId, auction.id, 'auction payout from Auction.transactionId');
+      assert.equal((await link(rt.id)).loanId, rp.loanId, 'repayment entry from Repayment.transactionId');
+      assert.equal((await link(rtLegacy.id)).loanId, l4.id, 'legacy-typed repayment entry linked too');
 
       // Attributed to the migration, with the link in changedFields.
       const audit = await db.$queryRaw`SELECT source, action, reason, "changedFields", "dataOwnerId" FROM "AuditLog" WHERE "tableName" = 'Transaction' AND "recordId" = ${c1.id} AND operation = 'UPDATE'`;

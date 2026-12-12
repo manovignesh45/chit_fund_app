@@ -1,7 +1,10 @@
 /**
  * Pair loans with their DOCUMENT_CHARGE ledger entries.
  *
- * There is no foreign key from a DOCUMENT_CHARGE transaction to its loan. createLoan
+ * Since the ledger links (migration 20261213_ledger_reversals), createLoan sets Transaction.loanId
+ * on the entry, and the migration linked the unambiguous older ones; use that link first. This
+ * matcher is for the entries that still have no link. Before the links, there was no foreign key
+ * from a DOCUMENT_CHARGE transaction to its loan. createLoan
  * (app/api/loans/consolidated/route.ts) writes, in one database transaction and in this order:
  *   1. the LOAN_DISBURSEMENT (amount = loan amount, from_partner_id = the disbursing partner), then
  *   2. the DOCUMENT_CHARGE (amount = loan.documentCharge, the same `date`, to_partner_id = the same

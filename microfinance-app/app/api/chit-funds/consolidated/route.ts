@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import prisma from '../../../../lib/prisma';
 import { getCurrentUserId, getActorUserId } from '../../../../lib/auth';
 import { TRANSACTION_TYPES_CONFIG } from '../../../../config/config';
-import { calculateTransactionBalance, getCurrentPartnerBalance, getCurrentTotalBalance, recalculateBalancesAfterDeletion } from '../../../../lib/balanceCalculator';
+import { appendEntry, lockPartnerBalances } from '../../../../lib/ledger';
+import { resolveEnteredBy, reverseRecordEntries, toPublicLedgerError } from '../../../../lib/ledger/deletes';
 import { calculateChitFundOutsideAmount } from '../../../../lib/financialUtils';
 import { calculateChitProfitReconciliation } from '../../../../lib/chitCommission';
 import { autoUpdateCurrentMonths, invalidateCurrentMonths } from '../../../../lib/timeUtils';
@@ -1271,73 +1272,54 @@ async function addContribution(request: NextRequest, id: number, currentUserId: 
   const isPartialPayment = paidAmount < expectedAmount;
 
   try {
-    // Calculate balances before creating the transaction
     const contributionDate = new Date(body.paidDate);
-    const affectedPartnerId = collector.id; // CHIT_CONTRIBUTION affects the receiving partner
-    
-    const currentPartnerBalance = await getCurrentPartnerBalance(affectedPartnerId, currentUserId);
-    const currentTotalBalance = await getCurrentTotalBalance(currentUserId);
-    
-    const balanceCalculation = calculateTransactionBalance(
-      {
-        type: TRANSACTION_TYPES_CONFIG.CHIT_CONTRIBUTION,
-        amount: paidAmount,
-        from_partner_id: null,
-        to_partner_id: collector.id
-      },
-      affectedPartnerId,
-      currentPartnerBalance,
-      currentTotalBalance
-    );
 
-    // --- REFACTORED CONTRIBUTION CREATION (PLAN B) ---
-    // Create the Transaction first and nest the Contribution inside it (one audited transaction).
+    // One audited transaction, under the partner-balance lock: the contribution, its ledger entry
+    // (appended by lib/ledger with its running balances, linked by contributionId), then the
+    // contribution's 1:1 link to that entry.
     const ctx = await auditContext(request, 'contribution.create');
-    const createdTransaction = await withAudit(ctx, (tx) => tx.transaction.create({
-      data: {
+    const contribution = await withAudit(ctx, async (tx) => {
+      await lockPartnerBalances(tx, currentUserId);
+      const created = await tx.contribution.create({
+        data: {
+          memberId: parseInt(body.memberId),
+          chitFundId: id,
+          month: parseInt(body.month),
+          amount: paidAmount,
+          paidDate: contributionDate,
+          notes: body.notes || null,
+          balance: isPartialPayment ? expectedAmount - paidAmount : 0,
+          balancePaymentStatus: isPartialPayment ? 'Pending' : null,
+          collected_by_id: collector.id,
+          entered_by_id: collector.id,
+          createdById: currentUserId,
+        },
+      });
+      const entry = await appendEntry(tx, currentUserId, {
         type: TRANSACTION_TYPES_CONFIG.CHIT_CONTRIBUTION,
         amount: paidAmount,
         date: contributionDate,
         note: `Chit contribution from ${member.globalMember.name} - ${chitFund.name} Month ${body.month}`,
-        createdById: currentUserId,
-        action_performer: collector.name,
-        entered_by: collector.name,
-        to_partner_id: collector.id,
-        // Add balance tracking
-        partnerBalance: balanceCalculation.partnerBalance,
-        totalBalance: balanceCalculation.totalBalance,
-        // Nest the Contribution creation
-        contribution: {
-          create: {
-            memberId: parseInt(body.memberId),
-            chitFundId: id,
-            month: parseInt(body.month),
-            amount: paidAmount,
-            paidDate: contributionDate,
-            notes: body.notes || null,
-            balance: isPartialPayment ? expectedAmount - paidAmount : 0,
-            balancePaymentStatus: isPartialPayment ? 'Pending' : null,
-            collected_by_id: collector.id,
-            entered_by_id: collector.id,
-            createdById: currentUserId,
-          },
+        toPartnerId: collector.id,
+        fromPartnerName: null,
+        toPartnerName: null,
+        enteredBy: collector.name,
+        contributionId: created.id,
+      });
+      return tx.contribution.update({
+        where: { id: created.id },
+        data: { transactionId: entry.id },
+        include: {
+          collectedBy: true,
+          enteredBy: true,
+          member: { include: { globalMember: true } },
         },
-      },
-      include: {
-        // Include the new contribution and its related data in the response
-        contribution: {
-          include: {
-            collectedBy: true,
-            enteredBy: true,
-            member: { include: { globalMember: true } },
-          },
-        },
-      },
-    }));
+      });
+    });
 
     const actorUserId = (await getActorUserId(request)) ?? currentUserId;
     const actorName = await getActorName(actorUserId);
-    const memberName = createdTransaction.contribution?.member?.globalMember?.name ?? 'a member';
+    const memberName = contribution.member?.globalMember?.name ?? 'a member';
     await notifyOtherAdmins({
       actorId: actorUserId,
       type: 'contribution',
@@ -1346,10 +1328,10 @@ async function addContribution(request: NextRequest, id: number, currentUserId: 
       link: `/chit-funds/${id}/contributions`,
     });
 
-    return NextResponse.json(createdTransaction.contribution, { status: 201 });
+    return NextResponse.json(contribution, { status: 201 });
 
   } catch (error) {
-    return errorResponse(error, 'Create contribution', 'Failed to create contribution');
+    return errorResponse(toPublicLedgerError(error), 'Create contribution', 'Failed to create contribution');
   }
 }
 
@@ -1395,7 +1377,7 @@ async function payContributionBalance(request: NextRequest, id: number, currentU
     const amountPaid = await prisma.$transaction(async (tx) => {
       // Same lock the loan repayment writers take, so running balances are read and written in order
       // and two payments against one balance cannot both pass the check below.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('partner-balance'), ${currentUserId}::integer)`;
+      await lockPartnerBalances(tx, currentUserId);
       await setAuditContext(tx, ctx);
 
       // Re-read the amounts under the lock: this is the check that stops a balance being paid twice.
@@ -1407,35 +1389,19 @@ async function payContributionBalance(request: NextRequest, id: number, currentU
 
       const plan = planBalancePayment(existing, body.amount, body.paidDate);
 
-      const currentPartnerBalance = await getCurrentPartnerBalance(collector.id, currentUserId, undefined, tx);
-      const currentTotalBalance = await getCurrentTotalBalance(currentUserId, undefined, tx);
-      const balanceCalculation = calculateTransactionBalance(
-        {
-          type: TRANSACTION_TYPES_CONFIG.CHIT_CONTRIBUTION,
-          amount: plan.amount,
-          from_partner_id: null,
-          to_partner_id: collector.id,
-        },
-        collector.id,
-        currentPartnerBalance,
-        currentTotalBalance
-      );
-
-      await tx.transaction.create({
-        data: {
-          type: TRANSACTION_TYPES_CONFIG.CHIT_CONTRIBUTION,
-          amount: plan.amount,
-          date: plan.paidDate,
-          note: `Chit contribution from ${memberName} - ${chitFund.name} Month ${target.month} (balance payment)`,
-          createdById: currentUserId,
-          action_performer: collector.name,
-          entered_by: collector.name,
-          to_partner_id: collector.id,
-          partnerBalance: balanceCalculation.partnerBalance,
-          totalBalance: balanceCalculation.totalBalance,
-          balanceContributionId: existing.id,
-        },
-        select: { id: true },
+      // The payment's own ledger entry, linked to the contribution (balanceContributionId and the
+      // many-to-one contributionId); lib/ledger works out its running balances under the lock.
+      await appendEntry(tx, currentUserId, {
+        type: TRANSACTION_TYPES_CONFIG.CHIT_CONTRIBUTION,
+        amount: plan.amount,
+        date: plan.paidDate,
+        note: `Chit contribution from ${memberName} - ${chitFund.name} Month ${target.month} (balance payment)`,
+        toPartnerId: collector.id,
+        fromPartnerName: null,
+        toPartnerName: null,
+        enteredBy: collector.name,
+        balanceContributionId: existing.id,
+        contributionId: existing.id,
       });
 
       await tx.contribution.update({
@@ -1476,7 +1442,7 @@ async function payContributionBalance(request: NextRequest, id: number, currentU
     if (error instanceof BalancePaymentError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
     }
-    return errorResponse(error, 'Record balance payment', 'Failed to record balance payment');
+    return errorResponse(toPublicLedgerError(error), 'Record balance payment', 'Failed to record balance payment');
   }
 }
 
@@ -1523,64 +1489,45 @@ async function addAuction(request: NextRequest, id: number, currentUserId: numbe
   }
 
   try {
-    // Calculate balances before creating the transaction
     const auctionDate = new Date(body.date);
     const auctionAmount = parseFloat(body.amount);
-    const affectedPartnerId = partner.id; // AUCTION_PAYOUT affects the sending partner
-    
-    const currentPartnerBalance = await getCurrentPartnerBalance(affectedPartnerId, currentUserId);
-    const currentTotalBalance = await getCurrentTotalBalance(currentUserId);
-    
-    const balanceCalculation = calculateTransactionBalance(
-      {
-        type: TRANSACTION_TYPES_CONFIG.AUCTION_PAYOUT,
-        amount: auctionAmount,
-        from_partner_id: partner.id,
-        to_partner_id: null
-      },
-      affectedPartnerId,
-      currentPartnerBalance,
-      currentTotalBalance
-    );
 
-    // Use a transaction to ensure both auction creation and chit fund update are atomic
+    // Use a transaction to ensure auction creation, its ledger entry and the chit fund update are
+    // atomic, under the partner-balance lock (lib/ledger works out the entry's running balances).
     const ctx = await auditContext(request, 'auction.create');
     const [auction] = await prisma.$transaction(async (tx) => {
+      await lockPartnerBalances(tx, currentUserId);
       await setAuditContext(tx, ctx);
-      // 1. Create the Transaction and nest the Auction inside it.
-      const createdTransaction = await tx.transaction.create({
+      // 1. The auction, its AUCTION_PAYOUT entry (linked by auctionId), then the auction's 1:1
+      //    link to that entry.
+      const createdAuction = await tx.auction.create({
         data: {
-          type: TRANSACTION_TYPES_CONFIG.AUCTION_PAYOUT,
+          chitFundId: id,
+          winnerId: parseInt(body.winnerId),
+          month: parseInt(body.month),
           amount: auctionAmount,
           date: auctionDate,
-          note: `Auction payout to ${winner.globalMember.name} - ${chitFund.name} Month ${body.month}`,
-          createdById: currentUserId,
-          action_performer: partner.name,
-          entered_by: partner.name,
-          from_partner_id: partner.id,
-          // Add balance tracking
-          partnerBalance: balanceCalculation.partnerBalance,
-          totalBalance: balanceCalculation.totalBalance,
-          // Nest the Auction creation
-          auction: {
-            create: {
-              chitFundId: id,
-              winnerId: parseInt(body.winnerId),
-              month: parseInt(body.month),
-              amount: auctionAmount,
-              date: auctionDate,
-              notes: body.notes || null,
-              disbursed_by_id: partner.id,
-              entered_by_id: partner.id,
-            },
-          },
+          notes: body.notes || null,
+          disbursed_by_id: partner.id,
+          entered_by_id: partner.id,
         },
+      });
+      const entry = await appendEntry(tx, currentUserId, {
+        type: TRANSACTION_TYPES_CONFIG.AUCTION_PAYOUT,
+        amount: auctionAmount,
+        date: auctionDate,
+        note: `Auction payout to ${winner.globalMember.name} - ${chitFund.name} Month ${body.month}`,
+        fromPartnerId: partner.id,
+        fromPartnerName: null,
+        toPartnerName: null,
+        enteredBy: partner.name,
+        auctionId: createdAuction.id,
+      });
+      const linkedAuction = await tx.auction.update({
+        where: { id: createdAuction.id },
+        data: { transactionId: entry.id },
         include: {
-          auction: {
-            include: {
-              winner: { include: { globalMember: true } },
-            },
-          },
+          winner: { include: { globalMember: true } },
         },
       });
 
@@ -1602,7 +1549,7 @@ async function addAuction(request: NextRequest, id: number, currentUserId: numbe
         },
       });
 
-      return [createdTransaction.auction];
+      return [linkedAuction];
     });
 
     const actorUserId = (await getActorUserId(request)) ?? currentUserId;
@@ -1618,7 +1565,7 @@ async function addAuction(request: NextRequest, id: number, currentUserId: numbe
 
     return NextResponse.json(auction, { status: 201 });
   } catch (error) {
-    return errorResponse(error, 'Create auction', 'Failed to create auction');
+    return errorResponse(toPublicLedgerError(error), 'Create auction', 'Failed to create auction');
   }
 }
 
@@ -2145,78 +2092,45 @@ async function deleteContribution(request: NextRequest, id: number, currentUserI
   }
 
   try {
-    // Set inside the transaction callback once ledger entries have been removed; read after it commits.
-    const afterCommit: { recalculateFrom: { date: Date; id: number } | null } = { recalculateFrom: null };
     const ctx = await auditContext(request, 'contribution.delete');
     const missingReason = requireDeleteReason(ctx);
     if (missingReason) return missingReason;
+    const reason = ctx.reason!.trim();
 
-    await prisma.$transaction(async (tx) => {
+    // The ledger is append-only: the contribution's entries (its own, and the later payments toward
+    // its balance) get reversals, then the contribution is deleted, in one audited transaction.
+    const reversedTransactionIds = await prisma.$transaction(async (tx) => {
+      await lockPartnerBalances(tx, currentUserId);
       await setAuditContext(tx, ctx);
       // 1. Fetch the contribution to get its transactionId
       const contribution = await tx.contribution.findUnique({
         where: { id: parseInt(contributionId) },
-        include: {
-          transaction: {
-            select: {
-              id: true,
-              date: true,
-              createdAt: true
-            }
-          }
-        }
+        select: { id: true, chitFundId: true, transactionId: true },
       });
 
       if (!contribution || contribution.chitFundId !== id) {
         throw new PublicError('Contribution not found or does not belong to this chit fund', 404);
       }
 
-      // Ledger entries for later payments toward this contribution's balance go with it.
-      const balancePayments = await tx.transaction.findMany({
-        where: { balanceContributionId: contribution.id, createdById: currentUserId },
-        select: { id: true, date: true },
-      });
-      if (balancePayments.length > 0) {
-        await tx.transaction.deleteMany({
-          where: { id: { in: balancePayments.map((payment) => payment.id) } },
-        });
-      }
+      // 2. Reverse every live entry of the contribution: the 1:1 entry, its balance payments
+      //    (balanceContributionId) and anything else linked by contributionId.
+      const enteredBy = await resolveEnteredBy(tx, currentUserId, request.headers.get('x-active-partner'));
+      const reversals = await reverseRecordEntries(tx, currentUserId, {
+        ids: [contribution.transactionId],
+        linked: { OR: [{ contributionId: contribution.id }, { balanceContributionId: contribution.id }] },
+        label: `contribution #${contribution.id}`,
+      }, reason, { enteredBy });
 
-      // 2. Delete the associated transaction if it exists
-      if (contribution.transactionId) {
-        await tx.transaction.delete({
-          where: { id: contribution.transactionId },
-        });
-      }
-
-      // 3. Delete the contribution itself
+      // 3. Delete the contribution itself (the entries' links to it are set to NULL by the FKs)
       await tx.contribution.delete({
-        where: { id: parseInt(contributionId) },
+        where: { id: contribution.id },
       });
-
-      // 4. Note where running balances have to be recalculated from: the earliest ledger entry removed.
-      const removed = [...balancePayments, ...(contribution.transaction ? [contribution.transaction] : [])];
-      if (removed.length > 0) {
-        removed.sort((a, b) => a.date.getTime() - b.date.getTime() || a.id - b.id);
-        afterCommit.recalculateFrom = { date: removed[0].date, id: removed[0].id };
-      }
+      return reversals.map((r) => r.reversesId as number);
     }, BALANCE_WRITE_TRANSACTION);
 
-    // 5. Recalculate balances for all subsequent transactions, once the deletion has committed.
-    // The recalculation writes through the shared client, outside this transaction. Running it
-    // before the commit meant a slow run could time the transaction out and undo the deletion
-    // while leaving the recalculated balances in place.
-    if (afterCommit.recalculateFrom) {
-      await recalculateBalancesAfterDeletion(
-        currentUserId,
-        afterCommit.recalculateFrom.date,
-        afterCommit.recalculateFrom.id
-      );
-    }
-
-    return NextResponse.json({ success: true });
+    return NextResponse.json({ success: true, reversedTransactionIds });
   } catch (error) {
-    return errorResponse(error, 'Delete contribution', 'Failed to delete contribution');
+    return errorResponse(toPublicLedgerError(error), 'Delete contribution', 'Failed to delete contribution');
   }
 }
 
@@ -2235,65 +2149,44 @@ async function deleteAuction(request: NextRequest, id: number, currentUserId: nu
   }
 
   try {
-    // Set inside the transaction callback once the ledger entry has been removed; read after it commits.
-    const afterCommit: { recalculateFrom: { date: Date; id: number } | null } = { recalculateFrom: null };
     const ctx = await auditContext(request, 'auction.delete');
     const missingReason = requireDeleteReason(ctx);
     if (missingReason) return missingReason;
+    const reason = ctx.reason!.trim();
 
-    await prisma.$transaction(async (tx) => {
+    // The ledger is append-only: the auction's payout entry gets a reversal, then the auction is
+    // deleted, in one audited transaction.
+    const reversedTransactionIds = await prisma.$transaction(async (tx) => {
+      await lockPartnerBalances(tx, currentUserId);
       await setAuditContext(tx, ctx);
       // 1. Fetch the auction to get its transactionId
       const auction = await tx.auction.findUnique({
         where: { id: parseInt(auctionId) },
-        include: {
-          transaction: {
-            select: {
-              id: true,
-              date: true,
-              createdAt: true
-            }
-          }
-        }
+        select: { id: true, chitFundId: true, transactionId: true },
       });
 
       if (!auction || auction.chitFundId !== id) {
         throw new PublicError('Auction not found or does not belong to this chit fund', 404);
       }
 
-      // 2. Delete the associated transaction if it exists
-      if (auction.transactionId) {
-        await tx.transaction.delete({
-          where: { id: auction.transactionId },
-        });
-      }
+      // 2. Reverse every live entry of the auction (the 1:1 payout, and anything linked by auctionId)
+      const enteredBy = await resolveEnteredBy(tx, currentUserId, request.headers.get('x-active-partner'));
+      const reversals = await reverseRecordEntries(tx, currentUserId, {
+        ids: [auction.transactionId],
+        linked: { auctionId: auction.id },
+        label: `auction #${auction.id}`,
+      }, reason, { enteredBy });
 
-      // 3. Delete the auction itself
+      // 3. Delete the auction itself (the entries' links to it are set to NULL by the FK)
       await tx.auction.delete({
-        where: { id: parseInt(auctionId) },
+        where: { id: auction.id },
       });
-
-      // 4. Note where running balances have to be recalculated from: the ledger entry removed.
-      if (auction.transaction) {
-        afterCommit.recalculateFrom = { date: auction.transaction.date, id: auction.transaction.id };
-      }
+      return reversals.map((r) => r.reversesId as number);
     }, BALANCE_WRITE_TRANSACTION);
 
-    // 5. Recalculate balances for all subsequent transactions, once the deletion has committed.
-    // The recalculation writes through the shared client, outside this transaction. Running it
-    // before the commit meant a slow run could time the transaction out and undo the deletion
-    // while leaving the recalculated balances in place.
-    if (afterCommit.recalculateFrom) {
-      await recalculateBalancesAfterDeletion(
-        currentUserId,
-        afterCommit.recalculateFrom.date,
-        afterCommit.recalculateFrom.id
-      );
-    }
-
-    return NextResponse.json({ success: true });
+    return NextResponse.json({ success: true, reversedTransactionIds });
   } catch (error) {
-    return errorResponse(error, 'Delete auction', 'Failed to delete auction');
+    return errorResponse(toPublicLedgerError(error), 'Delete auction', 'Failed to delete auction');
   }
 }
 

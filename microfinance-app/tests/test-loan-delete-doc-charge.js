@@ -1,7 +1,9 @@
 // node tests/test-loan-delete-doc-charge.js --integration   (AUDIT_TEST_DB=<throwaway db>)
-// Loan deletion removes the loan's own DOCUMENT_CHARGE ledger entry (lib/documentChargeMatch.ts),
+// Loan deletion reverses the loan's own DOCUMENT_CHARGE ledger entry along with its disbursement
+// (the ledger is append-only: the entries stay, each gets a reversal). New loans link the entry by
+// Transaction.loanId; entries with no link (older data) are found by lib/documentChargeMatch.ts,
 // even when the borrower was renamed after the loan was created (the entry's note keeps the old
-// name), never takes another loan's entry, and leaves equally plausible entries alone with a
+// name), never taking another loan's entry, and leaving equally plausible entries alone with a
 // warning. The real route handlers (loans/consolidated create + delete, recalculate-balances) are
 // called with a signed auth cookie; each scenario uses its own owner so ledgers never mix.
 // It also checks scripts/sql/find-orphan-doc-charges.sql against the fixtures it leaves behind.
@@ -63,9 +65,11 @@ test('matcher: linked by createdAt beats the note; ties split by an exact name o
 });
 
 // ---------------------------------------------------------------- integration
-test('loan delete removes its own document charge', async (t) => {
+test('loan delete reverses its own document charge', async (t) => {
   const prisma = require('../lib/prisma').default;
   const { clearActorNameCache } = require('../lib/audit/context');
+  const { withAudit } = require('../lib/audit/withAudit');
+  const { reverseEntry } = require('../lib/ledger');
   const routes = {
     loans: require('../app/api/loans/consolidated/route'),
     recalculate: require('../app/api/recalculate-balances/route'),
@@ -82,6 +86,8 @@ test('loan delete removes its own document charge', async (t) => {
   disbursementDate.setMonth(disbursementDate.getMonth() - 1);
   disbursementDate.setDate(3);
   disbursementDate.setHours(0, 0, 0, 0);
+  /** Older data: an entry written before the ledger links (no loanId). Raw fixture write. */
+  const unlink = (...ids) => prisma.transaction.updateMany({ where: { id: { in: ids } }, data: { loanId: null } });
 
   let orgNo = 0;
   /** A fresh owner with partners Me and Kavi, and helpers bound to it. */
@@ -108,9 +114,17 @@ test('loan delete removes its own document charge', async (t) => {
           duration: 6, disbursementDate: disbursementDate.toISOString() } })));
         assert.equal(res.status, 201, 'loan created');
         const loan = await res.json();
-        const charges = await prisma.transaction.findMany({ where: { createdById: owner.id, type: 'DOCUMENT_CHARGE' }, orderBy: { id: 'desc' }, take: 1 });
-        const chargeId = documentCharge > 0 ? charges[0].id : null;
-        return { loan, disbursementId: loan.transactionId, chargeId };
+        const charge = documentCharge > 0
+          ? await prisma.transaction.findFirst({ where: { createdById: owner.id, type: 'DOCUMENT_CHARGE', loanId: loan.id } })
+          : null;
+        if (documentCharge > 0) assert.ok(charge, 'the document charge entry is linked to the new loan');
+        return { loan, disbursementId: loan.transactionId, chargeId: charge?.id ?? null };
+      },
+      /** A loan from before the 2025 document charge entries: documentCharge set, no charge entry. */
+      createLegacyLoan: async (opts = {}) => {
+        const created = await org.createLoan({ ...opts, documentCharge: 0 });
+        await prisma.loan.update({ where: { id: created.loan.id }, data: { documentCharge: opts.documentCharge ?? 500 } });
+        return created;
       },
       deleteLoan: async (id) => {
         const res = await quiet(() => routes.loans.DELETE(req(`/api/loans/consolidated?action=delete&id=${id}&reason=${encodeURIComponent('Entered by mistake')}`, { method: 'DELETE' })));
@@ -124,29 +138,47 @@ test('loan delete removes its own document charge', async (t) => {
         const after = (await ledger()).map((r) => [r.id, r.partnerBalance, r.totalBalance]);
         assert.deepEqual(before, after, 'stored balances match a full recalculation');
       },
-      ids: async () => (await ledger()).map((r) => r.id),
+      /** Entries that still count: not reversed, not a reversal (entry order). */
+      liveIds: async () => {
+        const rows = await ledger();
+        const reversed = new Set(rows.map((r) => r.reversesId).filter(Boolean));
+        return rows.filter((r) => !r.reversesId && !reversed.has(r.id)).map((r) => r.id);
+      },
+      /** Each id has exactly one reversal: same type, amount negated, same date; and it is in the response. */
+      assertReversed: async (ids, json) => {
+        for (const id of ids) {
+          const original = await prisma.transaction.findUnique({ where: { id } });
+          const reversal = await prisma.transaction.findUnique({ where: { reversesId: id } });
+          assert.ok(reversal, `entry #${id} reversed`);
+          assert.deepEqual([reversal.type, reversal.amount, reversal.date.getTime(), reversal.entryKind],
+            [original.type, -original.amount, original.date.getTime(), 'REVERSAL']);
+        }
+        if (json) assert.deepEqual([...json.reversedTransactionIds].sort((x, y) => x - y), [...ids].sort((x, y) => x - y));
+      },
     };
     return org;
   };
 
   try {
-    await t.test('normal delete removes the disbursement and the document charge', async () => {
+    await t.test('normal delete reverses the disbursement and the (linked) document charge', async () => {
       const o = await makeOrg();
       const a = await o.createLoan();
-      const b = await o.createLoan({ borrowerName: `Later ${tag}`, amount: 4000, documentCharge: 0 }); // after it, to re-run balances
+      const b = await o.createLoan({ borrowerName: `Later ${tag}`, amount: 4000, documentCharge: 0 });
       const { status, json } = await o.deleteLoan(a.loan.id);
       assert.equal(status, 200);
       assert.equal(json.message, 'Loan deleted successfully');
       assert.equal(json.documentChargeWarning, undefined);
-      assert.deepEqual(await o.ids(), [b.disbursementId]);
+      await o.assertReversed([a.disbursementId, a.chargeId], json);
+      assert.deepEqual(await o.liveIds(), [b.disbursementId]);
       await o.assertBalancesRecalc();
-      assert.equal((await o.ledger())[0].partnerBalance, -4000);
+      assert.equal((await o.ledger()).at(-1).partnerBalance, -4000);
     });
 
-    await t.test('borrower renamed before delete: the document charge still goes, balances correct', async () => {
+    await t.test('unlinked charge, borrower renamed before delete: the charge is still matched and reversed', async () => {
       const o = await makeOrg();
       const a = await o.createLoan({ borrowerName: `Ravi ${tag}`, amount: 20000, documentCharge: 700 });
       const b = await o.createLoan({ borrowerName: `Later ${tag}`, amount: 5000, documentCharge: 250 });
+      await unlink(a.chargeId, b.chargeId);
       await prisma.globalMember.update({ where: { id: a.loan.borrowerId }, data: { name: `Ravi Kumar ${tag}` } });
       const charge = await prisma.transaction.findUnique({ where: { id: a.chargeId } });
       assert.equal(charge.note, `Document charge for loan to Ravi ${tag}`, 'note keeps the old name');
@@ -155,67 +187,74 @@ test('loan delete removes its own document charge', async (t) => {
       const { status, json } = await o.deleteLoan(a.loan.id);
       assert.equal(status, 200);
       assert.equal(json.documentChargeWarning, undefined);
-      assert.deepEqual(await o.ids(), [b.disbursementId, b.chargeId]);
+      await o.assertReversed([a.disbursementId, a.chargeId], json);
+      assert.deepEqual(await o.liveIds(), [b.disbursementId, b.chargeId]);
       await o.assertBalancesRecalc();
       const rows = await o.ledger();
-      assert.deepEqual(rows.map((r) => [r.type, r.partnerBalance, r.totalBalance]), [['LOAN_DISBURSEMENT', -5000, -5000], ['DOCUMENT_CHARGE', -4750, -4750]]);
+      assert.deepEqual(rows.at(-1).totalBalance, -4750, 'only the other loan counts: -5000 + 250');
     });
 
-    await t.test('two loans, same borrower, amount, date and partner: each delete removes its own charge', async () => {
+    await t.test('two loans, same borrower, amount, date and partner (unlinked): each delete reverses its own charge', async () => {
       const o = await makeOrg();
       const first = await o.createLoan({ borrowerName: `Sita ${tag}` });
       const second = await o.createLoan({ globalMemberId: first.loan.borrowerId });
       const third = await o.createLoan({ globalMemberId: first.loan.borrowerId });
+      await unlink(first.chargeId, second.chargeId, third.chargeId);
       await prisma.globalMember.update({ where: { id: first.loan.borrowerId }, data: { name: `Sita Devi ${tag}` } });
       // Delete the middle one, then the first: neighbours keep their own entries.
       let r = await o.deleteLoan(second.loan.id);
       assert.equal(r.status, 200);
       assert.equal(r.json.documentChargeWarning, undefined);
-      assert.deepEqual(await o.ids(), [first.disbursementId, first.chargeId, third.disbursementId, third.chargeId]);
+      await o.assertReversed([second.disbursementId, second.chargeId], r.json);
+      assert.deepEqual(await o.liveIds(), [first.disbursementId, first.chargeId, third.disbursementId, third.chargeId]);
       await o.assertBalancesRecalc();
       r = await o.deleteLoan(first.loan.id);
       assert.equal(r.status, 200);
-      assert.deepEqual(await o.ids(), [third.disbursementId, third.chargeId]);
+      await o.assertReversed([first.disbursementId, first.chargeId], r.json);
+      assert.deepEqual(await o.liveIds(), [third.disbursementId, third.chargeId]);
       await o.assertBalancesRecalc();
       assert.equal((await o.ledger()).at(-1).partnerBalance, -9500);
     });
 
     await t.test('the same amount and date from another partner is not taken', async () => {
       const o = await makeOrg();
-      const mine = await o.createLoan({ borrowerName: `Gopi ${tag}` });
+      const mine = await o.createLegacyLoan({ borrowerName: `Gopi ${tag}` }); // mine has no entry
       const theirs = await o.createLoan({ borrowerName: `Gopi ${tag}`, partner: 'Kavi' });
-      await prisma.transaction.delete({ where: { id: mine.chargeId } }); // mine has no entry now
+      await unlink(theirs.chargeId);
       const r = await o.deleteLoan(mine.loan.id);
       assert.equal(r.status, 200);
       // The name fallback still matches Kavi's entry by note ("Gopi"), as the old lookup did, but
       // Kavi's loan is linked to it first, so it is not taken.
-      assert.deepEqual(await o.ids(), [theirs.disbursementId, theirs.chargeId]);
+      await o.assertReversed([mine.disbursementId], r.json);
+      assert.deepEqual(await o.liveIds(), [theirs.disbursementId, theirs.chargeId]);
       await o.assertBalancesRecalc();
     });
 
-    await t.test('loan with no document charge: only the disbursement goes', async () => {
+    await t.test('loan with no document charge: only the disbursement is reversed', async () => {
       const o = await makeOrg();
       const keep = await o.createLoan({ borrowerName: `Keep ${tag}`, amount: 3000, documentCharge: 300 });
       const plain = await o.createLoan({ borrowerName: `Plain ${tag}`, amount: 3000, documentCharge: 0 });
       const r = await o.deleteLoan(plain.loan.id);
       assert.equal(r.status, 200);
       assert.equal(r.json.documentChargeWarning, undefined);
-      assert.deepEqual(await o.ids(), [keep.disbursementId, keep.chargeId]);
+      await o.assertReversed([plain.disbursementId], r.json);
+      assert.deepEqual(await o.liveIds(), [keep.disbursementId, keep.chargeId]);
       await o.assertBalancesRecalc();
     });
 
-    await t.test('legacy loan (full amount out, no document charge entry): only the disbursement goes', async () => {
+    await t.test('legacy loan (full amount out, no document charge entry): only the disbursement is reversed', async () => {
       const o = await makeOrg();
-      const legacy = await o.createLoan({ borrowerName: `Old ${tag}`, amount: 25000, documentCharge: 1000 });
-      await prisma.transaction.delete({ where: { id: legacy.chargeId } }); // the pre-Dec-2025 shape
-      // A newer loan for the same charge, date and partner, created right after (inside the window).
+      const legacy = await o.createLegacyLoan({ borrowerName: `Old ${tag}`, amount: 25000, documentCharge: 1000 });
+      // A newer loan for the same charge, date and partner, created right after (inside the window), unlinked.
       const newer = await o.createLoan({ borrowerName: `New ${tag}`, amount: 25000, documentCharge: 1000 });
+      await unlink(newer.chargeId);
       warnings.length = 0;
       const r = await o.deleteLoan(legacy.loan.id);
       assert.equal(r.status, 200);
       assert.equal(r.json.documentChargeWarning, undefined);
       assert.ok(warnings.some((w) => w.includes('DOCUMENT_CHARGE transaction not found')), 'logs that no entry was found, as before');
-      assert.deepEqual(await o.ids(), [newer.disbursementId, newer.chargeId]);
+      await o.assertReversed([legacy.disbursementId], r.json);
+      assert.deepEqual(await o.liveIds(), [newer.disbursementId, newer.chargeId]);
       await o.assertBalancesRecalc();
     });
 
@@ -223,6 +262,7 @@ test('loan delete removes its own document charge', async (t) => {
       const o = await makeOrg();
       const a = await o.createLoan({ borrowerName: `Twin A ${tag}` });
       const b = await o.createLoan({ borrowerName: `Twin B ${tag}` });
+      await unlink(a.chargeId, b.chargeId);
       // Same timestamps for both pairs (only possible through imports or hand edits) and both
       // borrowers renamed, so nothing tells the two entries apart.
       const t0 = new Date('2026-01-05T10:00:00.000Z');
@@ -238,19 +278,38 @@ test('loan delete removes its own document charge', async (t) => {
       assert.match(r.json.documentChargeWarning, /could not be told apart/);
       assert.ok(warnings.some((w) => w.includes('ambiguous')), 'logged');
       assert.equal(await prisma.loan.count({ where: { id: a.loan.id } }), 0);
-      assert.deepEqual((await o.ids()).sort((x, y) => x - y), [b.disbursementId, a.chargeId, b.chargeId].sort((x, y) => x - y));
+      await o.assertReversed([a.disbursementId], r.json);
+      assert.deepEqual((await o.liveIds()).sort((x, y) => x - y), [b.disbursementId, a.chargeId, b.chargeId].sort((x, y) => x - y));
 
       // With one borrower's name still on its note, the tie is split by the name.
       const o2 = await makeOrg();
       const c = await o2.createLoan({ borrowerName: `Twin C ${tag}` });
       const d = await o2.createLoan({ borrowerName: `Twin D ${tag}` });
+      await unlink(c.chargeId, d.chargeId);
       await prisma.transaction.updateMany({ where: { id: { in: [c.disbursementId, d.disbursementId] } }, data: { createdAt: t0 } });
       await prisma.transaction.updateMany({ where: { id: { in: [c.chargeId, d.chargeId] } }, data: { createdAt: new Date(t0.getTime() + 1) } });
       await prisma.globalMember.update({ where: { id: c.loan.borrowerId }, data: { name: `Twin C2 ${tag}` } });
       const r2 = await o2.deleteLoan(c.loan.id);
       assert.equal(r2.status, 200);
       assert.equal(r2.json.documentChargeWarning, undefined);
-      assert.deepEqual(await o2.ids(), [d.disbursementId, d.chargeId]);
+      await o2.assertReversed([c.disbursementId, c.chargeId], r2.json);
+      assert.deepEqual(await o2.liveIds(), [d.disbursementId, d.chargeId]);
+    });
+
+    await t.test('an already reversed charge is not a candidate (the second twin is matched after the first)', async () => {
+      const o = await makeOrg();
+      const a = await o.createLoan({ borrowerName: `Pair A ${tag}` });
+      const b = await o.createLoan({ borrowerName: `Pair B ${tag}` });
+      await unlink(a.chargeId, b.chargeId);
+      let r = await o.deleteLoan(a.loan.id);
+      assert.equal(r.status, 200);
+      await o.assertReversed([a.disbursementId, a.chargeId], r.json);
+      r = await o.deleteLoan(b.loan.id);
+      assert.equal(r.status, 200, JSON.stringify(r.json));
+      await o.assertReversed([b.disbursementId, b.chargeId], r.json);
+      assert.deepEqual(await o.liveIds(), []);
+      await o.assertBalancesRecalc();
+      assert.equal((await o.ledger()).at(-1).totalBalance, 0);
     });
 
     // ---- scripts/sql/find-orphan-doc-charges.sql against these fixtures ----
@@ -265,19 +324,23 @@ test('loan delete removes its own document charge', async (t) => {
       });
       const ours = (rows) => rows.filter((r) => String(r.owner_email || '').includes(tag));
 
-      // So far the fixtures hold no orphan: the ambiguous case kept two entries for one loan left
-      // (it shows as "check" since the deleted twin's entry still has a loan candidate).
+      // So far the fixtures hold no orphan: reversed pairs are left out, and the ambiguous case kept
+      // two entries for one loan left (it shows as "check" since the deleted twin's entry still has
+      // a loan candidate).
       let rows = ours(await run());
       assert.deepEqual(rows.filter((r) => r.kind === 'orphan'), [], 'no orphan yet');
 
-      // Make one: a renamed borrower's loan deleted the old way (disbursement + loan only).
+      // Make one: an unlinked charge of a loan deleted with only its disbursement reversed.
       const o = await makeOrg();
       const a = await o.createLoan({ borrowerName: `Lost ${tag}`, amount: 12000, documentCharge: 600 });
       const keep = await o.createLoan({ borrowerName: `Kept ${tag}`, amount: 12000, documentCharge: 400 });
-      await prisma.$transaction([
-        prisma.loan.delete({ where: { id: a.loan.id } }),
-        prisma.transaction.delete({ where: { id: a.disbursementId } }),
-      ]);
+      await unlink(a.chargeId);
+      const ctx = { source: 'app', action: 'test.fixture', reason: 'fixture', actorUserId: o.owner.id, actorName: 'fixture',
+        actorPartnerId: null, dataOwnerId: o.owner.id, requestId: randomUUID(), ip: null, userAgent: null };
+      await withAudit(ctx, async (tx) => {
+        await reverseEntry(tx, o.owner.id, a.disbursementId, 'fixture: old-style delete');
+        await tx.loan.delete({ where: { id: a.loan.id } });
+      });
       rows = ours(await run());
       const orphans = rows.filter((r) => r.kind === 'orphan');
       assert.deepEqual(orphans.map((r) => [r.id, Number(r.amount), r.partner]), [[a.chargeId, 600, 'Me']]);

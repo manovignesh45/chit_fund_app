@@ -16,7 +16,7 @@
 #   4. loan-delete-doc-charge/           integration suites (these write raw fixtures and
 #      delete-reason/trigger/context/
 #      list/recovery/balance/ledger      unattributed rows deliberately; test-audit-list.js's
-#                                         plain-Prisma fixtures are source='db' rows; ledger-core
+#      (core, deletes)                    plain-Prisma fixtures are source='db' rows; ledger-core
 #                                         also re-runs the ledger migration's link backfill)
 #   5. plain (in-memory) suites
 # Prints a pass/fail table and exits non-zero if any suite failed.
@@ -69,6 +69,7 @@ SUITES=(
   "test-loan-recovery.js --integration"
   "test-contribution-balance.js --integration"
   "test-ledger-core.js --integration"
+  "test-ledger-deletes.js --integration"
   "test-manual-transactions.js"
   "test-member-dues.js"
   "test-calendar-pending.js"

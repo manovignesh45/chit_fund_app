@@ -145,16 +145,31 @@ if (integration) test('database workflow: part and full balance payments, ledger
     const listed = listing.allContributions.find(c => c.id === contribution.id);
     assert.equal(listed.balancePaymentStatus, 'Paid'); assert.equal(listed.amount, 5800);
 
-    // Deleting the contribution removes its original entry and both balance entries, and restores the running balance.
-    assert.equal((await call('DELETE', 'delete-contribution', { contributionId: contribution.id })).status, 200);
+    // Deleting the contribution reverses its original entry and both balance entries (the entries
+    // stay, the reversals are appended in entry order), which restores the running balance.
+    const removed = await call('DELETE', 'delete-contribution', { contributionId: contribution.id });
+    assert.equal(removed.status, 200);
+    const reversedIds = (await removed.json()).reversedTransactionIds;
+    assert.deepEqual(reversedIds, [original.id, ...payments.map(e => e.id)], 'entry order');
     const remaining = await ledger();
-    assert.equal(remaining.length, 1);
-    assert.equal(remaining[0].totalBalance, 5800); assert.equal(remaining[0].partnerBalance, 5800);
+    assert.equal(remaining.length, 7);
+    const reversals = remaining.slice(4);
+    assert.deepEqual(reversals.map(r => [r.reversesId, r.amount, r.entryKind]), [[original.id, -2000, 'REVERSAL'], [payments[0].id, -1000, 'REVERSAL'], [payments[1].id, -2800, 'REVERSAL']]);
+    assert.deepEqual(remaining.slice(0, 4).map(r => [r.id, r.totalBalance]), entries.map(r => [r.id, r.totalBalance]), 'earlier rows untouched');
+    assert.equal(remaining.at(-1).totalBalance, 5800); assert.equal(remaining.at(-1).partnerBalance, 5800);
     assert.equal(await row(contribution.id), null);
+    // The record's links are set to NULL with it; the pairs net to zero.
+    assert.ok(remaining.every(r => r.contributionId === null || r.id === remaining[0].id));
 
-    // A contribution with no balance payments is deleted exactly as before.
+    // A contribution with no balance payments: one reversal.
     const month3 = await db.contribution.findFirst({ where: { chitFundId: fund.id, month: 3 } });
     assert.equal((await call('DELETE', 'delete-contribution', { contributionId: month3.id })).status, 200);
-    assert.equal((await ledger()).length, 0);
+    const final = await ledger();
+    assert.equal(final.length, 8);
+    assert.equal(final.at(-1).reversesId, month3.transactionId);
+    assert.equal(final.at(-1).totalBalance, 0);
+    assert.equal(final.reduce((sum, r) => sum + r.amount, 0), 0);
+    // Deleting it again is refused cleanly.
+    assert.equal((await call('DELETE', 'delete-contribution', { contributionId: month3.id })).status, 404);
   } finally { await db.$disconnect(); }
 });

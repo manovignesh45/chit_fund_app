@@ -392,7 +392,11 @@ function replayEffects(transaction: {
 }
 
 /**
- * Bring the stored running balances back in line after ledger entries were deleted.
+ * Entry-order full replay of the stored running balances (a repair and test tool).
+ *
+ * The app no longer deletes ledger entries (deletes post reversals through lib/ledger, which append
+ * with correct running balances), so no app flow calls this any more; tests use it to prove that
+ * stored balances equal a full replay (no drift). The name is historical.
  *
  * Replays the user's whole ledger in entry order (createdAt, then id) by the same rules as
  * app/api/recalculate-balances and rewrites only the rows whose stored partnerBalance or
@@ -400,7 +404,7 @@ function replayEffects(transaction: {
  * replayed only the entries dated after the deleted one, in date order, starting from partner
  * balances that left out earlier entries of the same day, and it ignored DOCUMENT_CHARGE, so the
  * stored balances drifted (e.g. deleting one of two loans given on the same day).
- * The date and id of the deleted entry are no longer needed; the parameters stay for the callers.
+ * The date and id parameters are ignored; they stay for older callers.
  */
 export async function recalculateBalancesAfterDeletion(
   userId: number,

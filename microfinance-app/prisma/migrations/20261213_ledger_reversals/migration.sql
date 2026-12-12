@@ -3,8 +3,9 @@
 --    Transaction.reversesId (self-relation, one reversal per entry), the many-to-one links
 --    Transaction.loanId / contributionId / auctionId, and the LoanTopUp table.
 -- 2. Extras (below the "ledger-extras" marker; invisible to Prisma, so no drift): audit triggers on
---    "LoanTopUp", and a backfill of the new links on existing entries, attributed in the audit log
---    as source 'system', action 'ledger.backfill-links'.
+--    "LoanTopUp", and a backfill of the new links on existing entries (loan disbursements, loan
+--    repayments, contributions, auction payouts, unambiguous document charges), attributed in the
+--    audit log as source 'system', action 'ledger.backfill-links'.
 -- Test databases built with `prisma db push` get the extras from
 -- ~/.cache/chit-fund-ui-standard/apply-ledger.sh, which runs everything after the marker line.
 
@@ -106,6 +107,12 @@ SELECT set_config('audit.source', 'system', false),
 UPDATE "Transaction" t SET "loanId" = l.id
   FROM "Loan" l
  WHERE l."transactionId" = t.id AND t."loanId" IS NULL;
+
+-- Loan repayments (and recovery receipts): the 1:1 Repayment.transactionId -> Repayment.loanId,
+-- whatever the entry's type, so every entry of a loan is reachable by loanId (Phase 2).
+UPDATE "Transaction" t SET "loanId" = r."loanId"
+  FROM "Repayment" r
+ WHERE r."transactionId" = t.id AND t."loanId" IS NULL;
 
 -- Contributions: the 1:1 Contribution.transactionId, then later balance payments.
 UPDATE "Transaction" t SET "contributionId" = c.id
