@@ -1,5 +1,6 @@
 import { randomBytes } from 'crypto';
 import { hash } from 'bcrypt';
+import type { Prisma } from '@prisma/client';
 import prisma from './prisma';
 
 /**
@@ -10,7 +11,13 @@ import prisma from './prisma';
  * the user list (list-users). Each new login gets a random, unusable password: the
  * primary admin sets a real one from the /users page (set-user-password). Existing
  * users are never modified here; read and login paths never write.
+ *
+ * The writing helpers take an optional `db` (default: the shared client). Pass the
+ * transaction client of a withAudit() transaction (lib/audit/withAudit.ts) so the created
+ * login is attributed to the request in the audit log and commits with the rest of it.
  */
+
+type Db = Prisma.TransactionClient;
 
 function partnerEmail(partnerName: string, adminEmail: string): string {
   const slug = partnerName.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -18,8 +25,8 @@ function partnerEmail(partnerName: string, adminEmail: string): string {
   return `${slug}@${domain}`;
 }
 
-async function getPrimaryAdmin() {
-  return prisma.user.findFirst({
+async function getPrimaryAdmin(db: Db = prisma) {
+  return db.user.findFirst({
     where: { role: 'admin', dataOwnerId: null },
     orderBy: { id: 'asc' },
   });
@@ -31,7 +38,7 @@ async function unusablePasswordHash(): Promise<string> {
 }
 
 /** `slug@domain`, or `slug+<partnerId>@domain` (then `-2`, `-3`, ...) when that address is taken. */
-async function uniquePartnerEmail(partner: { id: number; name: string }, adminEmail: string): Promise<string> {
+async function uniquePartnerEmail(partner: { id: number; name: string }, adminEmail: string, db: Db = prisma): Promise<string> {
   const base = partnerEmail(partner.name, adminEmail);
   const [local, domain] = base.split('@');
   const slug = local || `partner${partner.id}`;
@@ -39,7 +46,7 @@ async function uniquePartnerEmail(partner: { id: number; name: string }, adminEm
   for (let n = 2; n < 50; n++) candidates.push(`${slug}+${partner.id}-${n}@${domain}`);
 
   for (const email of candidates) {
-    const taken = await prisma.user.findUnique({ where: { email }, select: { id: true } });
+    const taken = await db.user.findUnique({ where: { email }, select: { id: true } });
     if (!taken) return email;
   }
   return `${slug}+${partner.id}-${randomBytes(4).toString('hex')}@${domain}`;
@@ -49,20 +56,20 @@ async function uniquePartnerEmail(partner: { id: number; name: string }, adminEm
  * Creates the login for one active partner of the primary admin if it has none.
  * Returns the login's email when one was created, otherwise null.
  */
-export async function ensurePartnerLoginUser(partnerId: number): Promise<string | null> {
-  const primaryAdmin = await getPrimaryAdmin();
+export async function ensurePartnerLoginUser(partnerId: number, db: Db = prisma): Promise<string | null> {
+  const primaryAdmin = await getPrimaryAdmin(db);
   if (!primaryAdmin) return null;
 
-  const partner = await prisma.partner.findFirst({
+  const partner = await db.partner.findFirst({
     where: { id: partnerId, createdById: primaryAdmin.id, isActive: true },
   });
   if (!partner) return null;
 
-  const existingUser = await prisma.user.findFirst({ where: { partnerId: partner.id }, select: { id: true } });
+  const existingUser = await db.user.findFirst({ where: { partnerId: partner.id }, select: { id: true } });
   if (existingUser) return null;
 
-  const email = await uniquePartnerEmail(partner, primaryAdmin.email);
-  await prisma.user.create({
+  const email = await uniquePartnerEmail(partner, primaryAdmin.email, db);
+  await db.user.create({
     data: {
       name: partner.name,
       email,
@@ -75,18 +82,37 @@ export async function ensurePartnerLoginUser(partnerId: number): Promise<string 
   return email;
 }
 
+/**
+ * ensurePartnerLoginUser inside an open transaction, where a failure must not undo the rest
+ * (the partner create / update it follows). Runs under a SAVEPOINT: on error the login's
+ * statements are rolled back, the error is logged, the transaction stays usable and null is
+ * returned. Postgres only (SAVEPOINT); `tx` must be an interactive transaction client.
+ */
+export async function ensurePartnerLoginUserInTx(partnerId: number, tx: Db): Promise<string | null> {
+  await tx.$executeRawUnsafe('SAVEPOINT partner_login');
+  try {
+    const email = await ensurePartnerLoginUser(partnerId, tx);
+    await tx.$executeRawUnsafe('RELEASE SAVEPOINT partner_login');
+    return email;
+  } catch (loginError) {
+    console.error('Error creating partner login:', loginError);
+    await tx.$executeRawUnsafe('ROLLBACK TO SAVEPOINT partner_login');
+    return null;
+  }
+}
+
 /** Creates missing logins for every active partner of the primary admin (never touches existing users). */
-export async function ensurePartnerLoginUsers(): Promise<{
+export async function ensurePartnerLoginUsers(db: Db = prisma): Promise<{
   primaryAdminId: number;
   created: string[];
   existing: string[];
 }> {
-  const primaryAdmin = await getPrimaryAdmin();
+  const primaryAdmin = await getPrimaryAdmin(db);
   if (!primaryAdmin) {
     throw new Error('Primary admin account not found');
   }
 
-  const partners = await prisma.partner.findMany({
+  const partners = await db.partner.findMany({
     where: { createdById: primaryAdmin.id, isActive: true },
     orderBy: { name: 'asc' },
   });
@@ -94,7 +120,7 @@ export async function ensurePartnerLoginUsers(): Promise<{
   const created: string[] = [];
   const existing: string[] = [];
   for (const partner of partners) {
-    const email = await ensurePartnerLoginUser(partner.id);
+    const email = await ensurePartnerLoginUser(partner.id, db);
     if (email) created.push(partner.name);
     else existing.push(partner.name);
   }

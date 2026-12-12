@@ -3,6 +3,8 @@ import prisma from '../../../../lib/prisma';
 import { getCurrentUserId } from '../../../../lib/auth';
 import { parseListParams, type SortTarget } from '../../../../lib/list/server';
 import { buildMeta } from '../../../../lib/list/types';
+import { auditContext } from '../../../../lib/audit/context';
+import { withAudit } from '../../../../lib/audit/withAudit';
 
 // Use ISR with a 5-minute revalidation period (mirrors chit-funds/consolidated)
 export const revalidate = 300;
@@ -232,7 +234,8 @@ async function createTemplate(request: NextRequest, currentUserId: number) {
   const isFixed = body.chitFundType === 'Fixed';
   const patternSource = body.fixedAmountsPattern ?? body.fixedAmounts;
 
-  const template = await prisma.chitFundTemplate.create({
+  const ctx = await auditContext(request, 'template.create');
+  const template = await withAudit(ctx, (tx) => tx.chitFundTemplate.create({
     data: {
       name: body.name,
       description: body.description || null,
@@ -245,7 +248,7 @@ async function createTemplate(request: NextRequest, currentUserId: number) {
       fixedAmountsPattern: isFixed ? normalizePattern(patternSource, duration) : undefined,
       createdById: currentUserId,
     },
-  });
+  }));
 
   return NextResponse.json(template, { status: 201 });
 }
@@ -295,7 +298,10 @@ async function updateTemplate(request: NextRequest, id: number, currentUserId: n
     }
   }
 
-  const template = await prisma.chitFundTemplate.update({ where: { id }, data });
+  // Archiving through the edit form (only isArchived: true changes) is logged as an archive.
+  const archiveOnly = Object.keys(data).length === 1 && data.isArchived === true;
+  const ctx = await auditContext(request, archiveOnly ? 'template.archive' : 'template.update');
+  const template = await withAudit(ctx, (tx) => tx.chitFundTemplate.update({ where: { id }, data }));
   return NextResponse.json(template);
 }
 
@@ -323,14 +329,16 @@ async function deleteTemplate(request: NextRequest, id: number, currentUserId: n
         { status: 409 }
       );
     }
-    await prisma.chitFundTemplate.delete({ where: { id } });
+    const ctx = await auditContext(request, 'template.delete');
+    await withAudit(ctx, (tx) => tx.chitFundTemplate.delete({ where: { id } }));
     return NextResponse.json({ success: true, deleted: true });
   }
 
   // Default: soft-archive (always safe — never affects existing funds).
-  const archived = await prisma.chitFundTemplate.update({
+  const ctx = await auditContext(request, 'template.archive');
+  const archived = await withAudit(ctx, (tx) => tx.chitFundTemplate.update({
     where: { id },
     data: { isArchived: true },
-  });
+  }));
   return NextResponse.json({ success: true, archived: true, template: archived });
 }

@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '../../../lib/prisma';
 import { getCurrentUserId, isPrimaryAdmin } from '../../../lib/auth';
-import { ensurePartnerLoginUser } from '../../../lib/partnerLogins';
+import { ensurePartnerLoginUserInTx } from '../../../lib/partnerLogins';
+import { auditContext } from '../../../lib/audit/context';
+import { withAudit } from '../../../lib/audit/withAudit';
 
 export async function GET(req: NextRequest) {
   try {
@@ -128,22 +130,23 @@ export async function POST(req: NextRequest) {
         }
     }
 
-    const partner = await prisma.partner.create({
-      data: {
-        name,
-        code: code || null, // Save code if provided
-        isActive: true,
-        createdById: userId,
-      },
-    });
+    const ctx = await auditContext(req, 'partner.create');
+    const partner = await withAudit(ctx, async (tx) => {
+      const created = await tx.partner.create({
+        data: {
+          name,
+          code: code || null, // Save code if provided
+          isActive: true,
+          createdById: userId,
+        },
+      });
 
-    // Give the new partner a login account (random password until the primary admin sets
-    // one on /users). Only partners of the primary admin get one; failure must not undo the partner.
-    try {
-      await ensurePartnerLoginUser(partner.id);
-    } catch (loginError) {
-      console.error('Error creating partner login:', loginError);
-    }
+      // Give the new partner a login account (random password until the primary admin sets
+      // one on /users). Only partners of the primary admin get one; failure must not undo the
+      // partner (the login runs under a savepoint and is rolled back alone).
+      await ensurePartnerLoginUserInTx(created.id, tx);
+      return created;
+    });
 
     return NextResponse.json({ partner }, { status: 201 });
   } catch (error: any) {
