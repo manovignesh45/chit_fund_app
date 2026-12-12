@@ -24,6 +24,7 @@ import {
   MessageSquare,
   PiggyBank,
   ReceiptText,
+  ScrollText,
   Settings,
   TrendingUp,
   UserCog,
@@ -95,6 +96,7 @@ export const NAV_GROUPS: NavGroup[] = [
       { id: 'users', label: 'Users', href: '/users', icon: UserCog },
       { id: 'partners', label: 'Partners', href: '/partners', icon: Handshake },
       { id: 'settings', label: 'Settings', href: '/settings', icon: Settings },
+      { id: 'audit', label: 'Audit log', href: '/audit', icon: ScrollText },
     ],
   },
 ];
@@ -175,6 +177,7 @@ export const ROUTES: RouteDef[] = [
   { pattern: '/users', label: 'Users' },
   { pattern: '/partners', label: 'Partners' },
   { pattern: '/settings', label: 'Settings' },
+  { pattern: '/audit', label: 'Audit log' },
 
   { pattern: '/messages', label: 'Messages', layout: 'full' },
   { pattern: '/notifications', label: 'Notifications' },
