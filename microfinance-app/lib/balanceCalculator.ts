@@ -346,161 +346,90 @@ export async function getTotalBalanceAsOf(
 }
 
 /**
- * Recalculate balances for all transactions after a specific date/time
- * This is used when a transaction is deleted to update subsequent transaction balances
+ * How one entry moves the running balances, by the same rules as app/api/recalculate-balances
+ * (the reference the stored running balances come from): the change to the total, and the change
+ * per partner.
+ */
+function replayEffects(transaction: {
+  type: string;
+  amount: number;
+  from_partner_id: number | null;
+  to_partner_id: number | null;
+}): { total: number; partners: Map<number, number> } {
+  const partners = new Map<number, number>();
+  const { amount, from_partner_id: from, to_partner_id: to } = transaction;
+  switch (transaction.type) {
+    case 'collection':
+    case 'CHIT_CONTRIBUTION':
+    case 'LOAN_REPAYMENT':
+    case 'DOCUMENT_CHARGE':
+    case 'balance_adjustment':
+      if (to) partners.set(to, amount);
+      return { total: amount, partners };
+    case 'expense':
+    case 'LOAN_DISBURSEMENT':
+    case 'AUCTION_PAYOUT':
+      if (from) partners.set(from, -amount);
+      return { total: -amount, partners };
+    case 'transfer':
+    case 'PARTNER_TO_PARTNER':
+      if (from) partners.set(from, -amount);
+      if (to) partners.set(to, amount);
+      return { total: 0, partners };
+    case 'RECORD_AMOUNT':
+      if (to) {
+        partners.set(to, amount);
+        return { total: amount, partners };
+      }
+      if (from) {
+        partners.set(from, -amount);
+        return { total: -amount, partners };
+      }
+      return { total: 0, partners };
+    default:
+      return { total: 0, partners };
+  }
+}
+
+/**
+ * Bring the stored running balances back in line after ledger entries were deleted.
+ *
+ * Replays the user's whole ledger in entry order (createdAt, then id) by the same rules as
+ * app/api/recalculate-balances and rewrites only the rows whose stored partnerBalance or
+ * totalBalance differ, so the result always equals a full recalculation. The previous version
+ * replayed only the entries dated after the deleted one, in date order, starting from partner
+ * balances that left out earlier entries of the same day, and it ignored DOCUMENT_CHARGE, so the
+ * stored balances drifted (e.g. deleting one of two loans given on the same day).
+ * The date and id of the deleted entry are no longer needed; the parameters stay for the callers.
  */
 export async function recalculateBalancesAfterDeletion(
   userId: number,
-  deletedTransactionDate: Date,
-  deletedTransactionId: number
+  _deletedTransactionDate?: Date,
+  _deletedTransactionId?: number
 ): Promise<void> {
-  // Get the balance state just before the deleted transaction
-  const transactionBeforeDeletion = await prisma.transaction.findFirst({
-    where: {
-      createdById: userId,
-      OR: [
-        { date: { lt: deletedTransactionDate } },
-        { 
-          AND: [
-            { date: deletedTransactionDate },
-            { id: { lt: deletedTransactionId } }
-          ]
-        }
-      ]
-    },
-    orderBy: [
-      { createdAt: 'desc' }
-    ],
-    select: { 
-      totalBalance: true,
-      partnerBalance: true,
-      to_partner_id: true,
-      from_partner_id: true
-    }
-  });
-
-  // Get starting balances
-  const startingTotalBalance = transactionBeforeDeletion?.totalBalance || 0;
-  
-  // Get all partner balances at this point
-  const partnerBalances = new Map<number, number>();
-  
-  // Get the latest balance for each partner before the deletion point
-  const partners = await prisma.partner.findMany({
+  const transactions = await prisma.transaction.findMany({
     where: { createdById: userId },
-    select: { id: true }
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    select: { id: true, type: true, amount: true, from_partner_id: true, to_partner_id: true, partnerBalance: true, totalBalance: true },
   });
 
-  for (const partner of partners) {
-    const partnerBalanceBeforeDeletion = await getCurrentPartnerBalance(
-      partner.id, 
-      userId, 
-      deletedTransactionDate
-    );
-    partnerBalances.set(partner.id, partnerBalanceBeforeDeletion);
-  }
-
-  // Get all transactions that need to be recalculated (after the deletion point)
-  const transactionsToUpdate = await prisma.transaction.findMany({
-    where: {
-      createdById: userId,
-      OR: [
-        { date: { gt: deletedTransactionDate } },
-        { 
-          AND: [
-            { date: deletedTransactionDate },
-            { id: { gt: deletedTransactionId } }
-          ]
-        }
-      ]
-    },
-    orderBy: [
-      { date: 'asc' },
-      { createdAt: 'asc' }
-    ]
-  });
-
-  let currentTotalBalance = startingTotalBalance;
-
-  // Recalculate each transaction
-  for (const transaction of transactionsToUpdate) {
-    // Calculate balance changes based on transaction type
-    let totalBalanceChange = 0;
-    const affectedPartners = new Map(); // partnerId -> balanceChange
-    
-    switch (transaction.type) {
-      case 'collection':
-      case 'CHIT_CONTRIBUTION':
-      case 'LOAN_REPAYMENT':
-        // Money coming in
-        totalBalanceChange = transaction.amount;
-        if (transaction.to_partner_id) {
-          affectedPartners.set(transaction.to_partner_id, transaction.amount);
-        }
-        break;
-
-      case 'expense':
-      case 'LOAN_DISBURSEMENT':
-      case 'AUCTION_PAYOUT':
-        // Money going out
-        totalBalanceChange = -transaction.amount;
-        if (transaction.from_partner_id) {
-          affectedPartners.set(transaction.from_partner_id, -transaction.amount);
-        }
-        break;
-
-      case 'transfer':
-      case 'PARTNER_TO_PARTNER':
-        // Internal transfer
-        totalBalanceChange = 0;
-        if (transaction.from_partner_id) {
-          affectedPartners.set(transaction.from_partner_id, -transaction.amount);
-        }
-        if (transaction.to_partner_id) {
-          affectedPartners.set(transaction.to_partner_id, transaction.amount);
-        }
-        break;
-
-      case 'balance_adjustment':
-        // Manual adjustment
-        totalBalanceChange = transaction.amount;
-        if (transaction.to_partner_id) {
-          affectedPartners.set(transaction.to_partner_id, transaction.amount);
-        }
-        break;
-
-      case 'RECORD_AMOUNT':
-        // Record amount - can be either credit (to_partner) or debit (from_partner)
-        if (transaction.to_partner_id) {
-          // Money coming in to to_partner (credit)
-          totalBalanceChange = transaction.amount;
-          affectedPartners.set(transaction.to_partner_id, transaction.amount);
-        } else if (transaction.from_partner_id) {
-          // Money going out from from_partner (debit)
-          totalBalanceChange = -transaction.amount;
-          affectedPartners.set(transaction.from_partner_id, -transaction.amount);
-        }
-        break;
+  let runningTotal = 0;
+  const partnerBalances = new Map<number, number>();
+  for (const transaction of transactions) {
+    const effect = replayEffects(transaction);
+    runningTotal += effect.total;
+    for (const [partnerId, change] of effect.partners) {
+      partnerBalances.set(partnerId, (partnerBalances.get(partnerId) || 0) + change);
     }
-
-    // Update running balances
-    currentTotalBalance += totalBalanceChange;
-
-    for (const [partnerId, balanceChange] of affectedPartners) {
-      const currentBalance = partnerBalances.get(partnerId) || 0;
-      partnerBalances.set(partnerId, currentBalance + balanceChange);
-    }
-
-    // Determine which partner balance to store
+    // The stored partner balance is the one of to_partner_id, else from_partner_id.
     const primaryPartnerId = transaction.to_partner_id || transaction.from_partner_id;
-    const transactionPartnerBalance = primaryPartnerId ? (partnerBalances.get(primaryPartnerId) || 0) : 0;
-
-    // Update the transaction record
+    const partnerBalance = primaryPartnerId ? (partnerBalances.get(primaryPartnerId) || 0) : 0;
+    if (transaction.partnerBalance === partnerBalance && transaction.totalBalance === runningTotal) continue;
     await prisma.transaction.update({
       where: { id: transaction.id },
       data: {
-        partnerBalance: transactionPartnerBalance,
-        totalBalance: currentTotalBalance
+        partnerBalance: partnerBalance,
+        totalBalance: runningTotal
       }
     });
   }
@@ -536,6 +465,7 @@ export async function recalculateAllBalances(userId: number): Promise<void> {
       case 'collection':
       case 'CHIT_CONTRIBUTION':
       case 'LOAN_REPAYMENT':
+      case 'DOCUMENT_CHARGE':
         // Money coming in - increases total and receiving partner's balance
         totalBalanceChange = transaction.amount;
         if (transaction.to_partner_id) {

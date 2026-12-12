@@ -190,7 +190,8 @@ export const loanWrites = {
   update: (id: number, body: Record<string, unknown>) => apiFetch<unknown>(consolidated('update', id), { method: 'PUT', body }),
   /** `reason` (required, 5+ characters) is sent as `?reason=` and kept in the audit log. */
   remove: (id: number, reason: string) =>
-    apiFetch<{ message?: string }>(`${consolidated('delete', id)}${withReason(reason)}`, { method: 'DELETE', body: { id } }),
+    apiFetch<{ message?: string; documentChargeWarning?: string; documentChargeCandidateIds?: number[] }>(
+      `${consolidated('delete', id)}${withReason(reason)}`, { method: 'DELETE', body: { id } }),
   addRepayment: (id: number, body: AddRepaymentBody) =>
     apiFetch<{ loan?: unknown }>(consolidated('add-repayment', id), { method: 'POST', body }),
   deleteRepayment: (id: number, repaymentId: number, reason: string) =>

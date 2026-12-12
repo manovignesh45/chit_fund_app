@@ -206,6 +206,20 @@ test('document-charge matching needs date, amount and borrower; leftovers are li
   assert.deepEqual(unmatched.map((c) => c.id), [10, 11]);
 });
 
+test('document-charge matching survives a renamed borrower when the entry is linked to the disbursement', () => {
+  const at = (ms) => new Date(Date.parse('2026-03-19T10:00:00.000Z') + ms);
+  const loans = [
+    { id: 1, borrower: 'Sarath Kumar', amount: 20700, documentCharge: 700, disbursementTransactionDate: day, disbursementCreatedAt: at(0), disbursementPartnerId: 1, ledgerDisbursed: 20700 },
+    { id: 2, borrower: 'Arun', amount: 20700, documentCharge: 700, disbursementTransactionDate: day, disbursementCreatedAt: at(60000), disbursementPartnerId: 1, ledgerDisbursed: 20700 },
+  ];
+  const charges = [
+    { id: 12, amount: 700, date: day, createdAt: at(60004), partnerId: 1, note: 'Document charge for loan to Arun' },
+    { id: 11, amount: 700, date: day, createdAt: at(3), partnerId: 1, note: 'Document charge for loan to Sarath' }, // old name
+  ];
+  const { byLoan, unmatched } = matchDocumentCharges(loans, charges);
+  assert.deepEqual([byLoan.get(1).id, byLoan.get(2).id, unmatched.length], [11, 12, 0]);
+});
+
 test('cash outflow counts the cash given (amount − document charge); profit still counts the charge', () => {
   const loan = { id: 1, amount: 10000, documentCharge: 500, loanType: 'Monthly', repaymentType: 'Monthly',
     interestRate: 0, remainingAmount: 10000, disbursementDate: new Date('2026-08-01'), repayments: [] };

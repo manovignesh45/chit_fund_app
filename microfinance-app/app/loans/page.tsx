@@ -145,8 +145,9 @@ function LoansList() {
   const selectedIds = React.useMemo(() => Array.from(selected).map(Number), [selected]);
 
   const deleteLoan = async (loan: LoanRecord, reason: string) => {
-    await loanWrites.remove(loan.id, reason);
+    const result = await loanWrites.remove(loan.id, reason);
     toast.success('Loan deleted', { description: borrowerName(loan) });
+    if (result?.documentChargeWarning) toast.warning('Document charge entry kept', { description: result.documentChargeWarning, duration: Infinity });
     void invalidateLoans(loan.borrowerId);
   };
 

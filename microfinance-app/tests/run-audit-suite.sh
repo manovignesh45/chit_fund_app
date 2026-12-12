@@ -13,7 +13,8 @@
 #   2. the three wiring suites           call every write action of the app (source must be 'app')
 #   3. test-audit-no-db-source.js        no source='db' rows except the wiring suites' fixture setup;
 #                                         runs BEFORE the suites that write without context on purpose
-#   4. delete-reason/trigger/context/    integration suites (these write raw fixtures and
+#   4. loan-delete-doc-charge/           integration suites (these write raw fixtures and
+#      delete-reason/trigger/context/
 #      list/recovery/balance             unattributed rows deliberately; test-audit-list.js's
 #                                         plain-Prisma fixtures are source='db' rows)
 #   5. plain (in-memory) suites
@@ -59,6 +60,7 @@ SUITES=(
   "test-audit-wiring-chits.js --integration"
   "test-audit-wiring-admin.js --integration"
   "test-audit-no-db-source.js --integration"
+  "test-loan-delete-doc-charge.js --integration"
   "test-audit-delete-reason.js --integration"
   "test-audit-triggers.js --integration"
   "test-audit-context.js --integration"
