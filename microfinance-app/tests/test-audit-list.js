@@ -376,6 +376,7 @@ if (integration) {
     // ---- repayment.delete (partner, with reason): the Transaction goes first, so Postgres nulls
     // Repayment.transactionId (an FK side-effect UPDATE), then the Repayment is deleted.
     await withAudit(ctx({ action: 'repayment.delete', reason: `duplicate ${tag}`, ...asPat }), async (tx) => {
+      await tx.$executeRaw`SELECT set_config('ledger.maintenance', 'on', true)`; // legacy-style fixture: "Transaction" is append-only (docs/ledger-rules.md)
       await tx.transaction.delete({ where: { id: repayment.transactionId } });
       await tx.repayment.delete({ where: { id: repayment.id } });
       await tx.loan.update({ where: { id: loan.id }, data: { remainingAmount: 10000 } });
@@ -393,10 +394,12 @@ if (integration) {
     await withAudit(ctx({ action: 'chitfund.update', ...asOwnerA }), (tx) => tx.chitFund.update({ where: { id: fund.id }, data: { description: `Edited ${tag}` } }));
     await withAudit(ctx({ action: 'contribution.update', ...asPat }), async (tx) => {
       await tx.contribution.update({ where: { id: contributions[0].id }, data: { amount: 3500 } });
+      await tx.$executeRaw`SELECT set_config('ledger.maintenance', 'on', true)`; // legacy-style fixture: "Transaction" is append-only (docs/ledger-rules.md)
       await tx.transaction.update({ where: { id: contributions[0].transactionId }, data: { amount: 3500 } });
     });
     await withAudit(ctx({ action: 'contribution.delete', reason: `wrong member ${tag}`, ...asOwnerA }), async (tx) => {
       await tx.contribution.delete({ where: { id: contributions[1].id } });
+      await tx.$executeRaw`SELECT set_config('ledger.maintenance', 'on', true)`; // legacy-style fixture: "Transaction" is append-only (docs/ledger-rules.md)
       await tx.transaction.delete({ where: { id: contributions[1].transactionId } });
     });
     const addedMember = await withAudit(ctx({ action: 'chitfund.member.add', ...asOwnerA }), (tx) =>

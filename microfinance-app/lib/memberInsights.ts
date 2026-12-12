@@ -14,6 +14,7 @@
  */
 import { calculateLoanProfit } from './financialUtils';
 import { calculateChitPayoutCommission } from './chitCommission';
+import type { TopUpTermsLike } from './loanTerms';
 
 type DateLike = Date | string;
 
@@ -69,6 +70,8 @@ export interface SummaryLoanInput {
   recoveryAmount?: number | null;
   recoveryOutcome?: string | null;
   repayments: SummaryRepaymentInput[];
+  /** Top-ups with their stored terms (lib/loanTerms): profit prices each payment on its date. */
+  topUps?: TopUpTermsLike[] | null;
 }
 
 export interface MemberSummaryTotals {

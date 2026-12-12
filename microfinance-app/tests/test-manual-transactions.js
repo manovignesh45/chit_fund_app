@@ -129,7 +129,9 @@ assert.equal(v.NOTE_SUGGESTIONS.RECORD_AMOUNT, undefined);
 assert.ok(v.NOTE_SUGGESTIONS.PARTNER_TO_PARTNER.length > 0);
 
 // ---- Dues tracker ----
-const d = load("lib/duesTracker.ts", { "./monthlyAggregations": load("lib/monthlyAggregations.ts") });
+// lib/loanTerms (top-up terms by date, Phase 4b) is pure; duesTracker and monthlyAggregations import it.
+const loanTerms = load("lib/loanTerms.ts", { "./fiscalPeriods": load("lib/fiscalPeriods.ts") });
+const d = load("lib/duesTracker.ts", { "./monthlyAggregations": load("lib/monthlyAggregations.ts", { "./loanTerms": loanTerms }), "./loanTerms": loanTerms });
 const asOf = new Date(2026, 9, 30); // 30 Oct 2026
 const all = { start: new Date(0), end: new Date(2026, 10, 30) };
 

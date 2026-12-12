@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { topUpTermsQuery } from '../../../../../lib/loanTerms';
 import prisma from '../../../../../lib/prisma';
 import { getCurrentUserId, getActorUserId, getLinkedPartnerId } from '../../../../../lib/auth';
 import { changeLoanRecovery, collectionPreview, recoveryAuditAction } from '../../../../../lib/loanRecoveryService';
@@ -15,6 +16,7 @@ export async function GET(request: NextRequest, { params }: Params) {
   if (!Number.isSafeInteger(id) || id <= 0) return NextResponse.json({ error: 'Invalid loan ID' }, { status: 400 });
   const loan = await prisma.loan.findFirst({ where: { id, createdById: ownerId }, include: {
     repayments: { orderBy: { paidDate: 'asc' } },
+    topUps: topUpTermsQuery(), // dues priced with the terms on each due date (lib/loanTerms)
     recoveryEvents: { orderBy: { createdAt: 'desc' }, include: { actor: { select: { name: true } } } },
   } });
   if (!loan) return NextResponse.json({ error: 'Loan not found' }, { status: 404 });

@@ -1,4 +1,5 @@
 import { computeLoanDuePeriods, getLoanDueDate, summarizePeriods } from './duesTracker';
+import { topUpTermsQuery } from './loanTerms';
 import { appendEntry, lockPartnerBalances } from './ledger';
 import { PublicError } from './apiError';
 import { resolveEnteredBy, reverseRecordEntries, toPublicLedgerError } from './ledger/deletes';
@@ -45,7 +46,7 @@ export async function changeLoanRecovery(db: any, context: {
       return await db.$transaction(async (tx: any) => {
         await lockPartnerBalances(tx, ownerId);
         await setAuditContext(tx, audit);
-        const loan = await tx.loan.findFirst({ where: { id: loanId, createdById: ownerId }, include: { repayments: true, borrower: true } });
+        const loan = await tx.loan.findFirst({ where: { id: loanId, createdById: ownerId }, include: { repayments: true, borrower: true, topUps: topUpTermsQuery() } });
         if (!loan) throw new RecoveryError('Loan not found', 404);
         const previous = await tx.loanRecoveryEvent.findUnique({ where: { loanId_requestId: { loanId, requestId: body.requestId } } });
         if (previous) {

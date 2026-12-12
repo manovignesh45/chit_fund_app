@@ -86,6 +86,11 @@ export interface LoanTopUpRecord {
   createdAt?: string;
   transactionId?: number | null;
   partner?: { id: number; name: string } | null;
+  /** The loan's terms just before / after the top-up (lib/loanTerms termsAt). */
+  previousInterestRate?: number | null;
+  previousInstallmentAmount?: number | null;
+  newInterestRate?: number | null;
+  newInstallmentAmount?: number | null;
 }
 
 /** Body of POST action=topup. The paying partner is the active partner (x-active-partner). */

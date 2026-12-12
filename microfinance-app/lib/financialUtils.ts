@@ -4,17 +4,35 @@
 
 import { Loan, Repayment, Contribution, Auction } from '@prisma/client';
 import { calculateChitPayoutCommission, CommissionFund, ChitProfitFund, getCountedChitAuctions } from './chitCommission';
+import { hasTopUps, termsForRepayment, type TopUpTermsLike } from './loanTerms';
+import { reducingReplay } from './loanTopUp';
 
 export type { ChitProfitFund };
 
 /**
+ * The loan fields calculateLoanProfit reads. `topUps` (with their stored terms, lib/loanTerms
+ * topUpTermsQuery) and `disbursementDate` are optional: a loan without top-ups prices every
+ * payment with its current terms, exactly as before top-ups existed.
+ */
+export type LoanProfitInput = Pick<Loan, 'amount' | 'interestRate' | 'interestPercentage' | 'documentCharge' | 'repaymentType' | 'loanType'> & {
+  disbursementDate?: Date | string | null;
+  installmentAmount?: number | null;
+  topUps?: readonly TopUpTermsLike[] | null;
+};
+
+/**
  * Calculate profit for a loan based on its type and repayments
- * @param loan The loan object
+ * @param loan The loan object (with its top-ups, when it has any)
  * @param repayments Array of repayments for the loan
  * @returns The calculated profit
+ *
+ * Loans with top-ups (lib/loanTerms): a Monthly payment earns the monthly interest in effect on its
+ * pricing date (min(due date of its period, paid date)), not the current one; a Reducing Balance
+ * loan's interest is replayed with each top-up added to the principal on its own date (the
+ * original amount before it), lib/loanTopUp reducingReplay.
  */
 export function calculateLoanProfit(
-  loan: Pick<Loan, 'amount' | 'interestRate' | 'interestPercentage' | 'documentCharge' | 'repaymentType' | 'loanType'>,
+  loan: LoanProfitInput,
   repayments: (Pick<Repayment, 'amount' | 'paymentType' | 'paidDate' | 'period'> & Partial<Pick<Repayment, 'principalComponent' | 'interestComponent'>>)[]
 ): number {
   // Document charge is always part of the profit
@@ -24,8 +42,14 @@ export function calculateLoanProfit(
   const ordinaryRepayments = repayments.filter(r => r.paymentType !== 'RECOVERY');
 
   // Different calculation based on loan type
+  const topUps = loan.topUps;
   if (loan.repaymentType === 'Monthly' && loan.loanType !== 'Reducing Balance') {
     // For monthly loans, profit comes from interest payments and document charge
+    if (hasTopUps(topUps)) {
+      // Each payment (interest-only or regular) earns the monthly interest in effect on its date.
+      const interest = ordinaryRepayments.reduce((sum, r) => sum + termsForRepayment(loan, topUps, r).interestRate, 0);
+      return interest + documentCharge + recoveryInterest;
+    }
 
     // Count interest-only payments
     const interestOnlyPayments = ordinaryRepayments.filter(r => r.paymentType === 'interestOnly').length;
@@ -51,6 +75,10 @@ export function calculateLoanProfit(
     return totalProfit;
   } else if (loan.loanType === 'Reducing Balance' || loan.repaymentType === 'Reducing Balance') {
     // For reducing balance loans, profit is the sum of calculated interest from each repayment
+    if (hasTopUps(topUps)) {
+      const original = (loan.amount || 0) - topUps.reduce((sum, t) => sum + (t.amount || 0), 0);
+      return reducingReplay(original, loan.interestPercentage || 0, topUps, repayments).interest + documentCharge;
+    }
     let totalInterestProfit = 0;
     let currentPrincipal = loan.amount || 0;
     const interestPercentage = (loan as any).interestPercentage || 0;
@@ -124,7 +152,7 @@ export function calculateChitFundProfitUpToCurrentMonth(
  * @returns The total profit from all loans
  */
 export function calculateTotalLoanProfit(
-  loans: Array<Pick<Loan, 'amount' | 'interestRate' | 'interestPercentage' | 'documentCharge' | 'repaymentType' | 'loanType'> & {
+  loans: Array<LoanProfitInput & {
     repayments: Pick<Repayment, 'amount' | 'paymentType' | 'paidDate' | 'period'>[]
   }>
 ): number {

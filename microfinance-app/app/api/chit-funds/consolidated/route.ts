@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import type { Prisma } from '@prisma/client';
 import prisma from '../../../../lib/prisma';
 import { getCurrentUserId, getActorUserId } from '../../../../lib/auth';
 import { TRANSACTION_TYPES_CONFIG } from '../../../../config/config';
@@ -2000,6 +2001,9 @@ async function updateAuction(request: NextRequest, id: number, currentUserId: nu
 //   return NextResponse.json({ success: true });
 // }
 
+// A whole fund can own hundreds of ledger entries; each reversal is a few queries under the lock.
+const CHIT_FUND_DELETE_TRANSACTION = { maxWait: 10000, timeout: 120000 };
+
 async function deleteChitFund(request: NextRequest, id: number, currentUserId: number) {
   const chitFund = await prisma.chitFund.findUnique({ where: { id } });
 
@@ -2011,39 +2015,52 @@ async function deleteChitFund(request: NextRequest, id: number, currentUserId: n
     return NextResponse.json({ error: 'You do not have permission to delete this chit fund' }, { status: 403 });
   }
 
-  // Deletion order matters due to foreign key constraints! One audited transaction, so every
-  // cascaded row is logged with its full old values under the same txId.
   const ctx = await auditContext(request, 'chitfund.delete');
   const missingReason = requireDeleteReason(ctx);
   if (missingReason) return missingReason;
-  await withAudit(ctx, async (tx) => {
-    // First, delete all contributions tied to the chit fund
-    await tx.contribution.deleteMany({
-      where: { chitFundId: id },
-    });
+  const reason = ctx.reason!.trim();
 
-    // Then, delete auctions if they exist
-    await tx.auction.deleteMany({
-      where: { chitFundId: id },
-    });
+  try {
+    // The ledger is append-only (decision D6): every live entry of the fund's contributions (their
+    // own entries and the later balance payments) and auctions gets a reversal, so the fund's money
+    // nets to zero; then the records are deleted. One audited transaction, so every reversal and
+    // every cascaded row is logged with its full old values under the same txId.
+    const reversedTransactionIds = await prisma.$transaction(async (tx) => {
+      await lockPartnerBalances(tx, currentUserId);
+      await setAuditContext(tx, ctx);
 
-    // Then, delete members
-    await tx.member.deleteMany({
-      where: { chitFundId: id },
-    });
+      const contributions = await tx.contribution.findMany({ where: { chitFundId: id }, select: { id: true, transactionId: true } });
+      const auctions = await tx.auction.findMany({ where: { chitFundId: id }, select: { id: true, transactionId: true } });
+      const contributionIds = contributions.map((c) => c.id);
+      const auctionIds = auctions.map((a) => a.id);
+      const linked: Prisma.TransactionWhereInput[] = [];
+      if (contributionIds.length) {
+        linked.push({ contributionId: { in: contributionIds } }, { balanceContributionId: { in: contributionIds } });
+      }
+      if (auctionIds.length) linked.push({ auctionId: { in: auctionIds } });
 
-    // Delete fixed amounts if they exist (for Fixed type chit funds)
-    await tx.chitFundFixedAmount.deleteMany({
-      where: { chitFundId: id },
-    });
+      const enteredBy = await resolveEnteredBy(tx, currentUserId, request.headers.get('x-active-partner'));
+      const reversals = await reverseRecordEntries(tx, currentUserId, {
+        ids: [...contributions.map((c) => c.transactionId), ...auctions.map((a) => a.transactionId)],
+        linked: linked.length ? { OR: linked } : undefined,
+        label: `chit fund "${chitFund.name}"`,
+      }, reason, { enteredBy });
 
-    // Finally, delete the chit fund
-    await tx.chitFund.delete({
-      where: { id },
-    });
-  });
+      // Deletion order matters due to foreign key constraints (the entries' links to the deleted
+      // contributions and auctions are set to NULL by the FKs).
+      await tx.contribution.deleteMany({ where: { chitFundId: id } });
+      await tx.auction.deleteMany({ where: { chitFundId: id } });
+      await tx.member.deleteMany({ where: { chitFundId: id } });
+      // Fixed amounts (for Fixed type chit funds)
+      await tx.chitFundFixedAmount.deleteMany({ where: { chitFundId: id } });
+      await tx.chitFund.delete({ where: { id } });
+      return reversals.map((r) => r.reversesId as number);
+    }, CHIT_FUND_DELETE_TRANSACTION);
 
-  return NextResponse.json({ success: true });
+    return NextResponse.json({ success: true, reversedTransactionIds });
+  } catch (error) {
+    return errorResponse(toPublicLedgerError(error), 'Delete chit fund', 'Failed to delete chit fund');
+  }
 }
 
 

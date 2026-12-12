@@ -25,6 +25,8 @@ import { summaryAmount } from '../../../../lib/ledgerEntries';
 import { getBalanceSummary } from '../../../../lib/balanceCalculator';
 import { auditContext } from '../../../../lib/audit/context';
 import { recordEvent } from '../../../../lib/audit/withAudit';
+import { topUpTermsQuery } from '../../../../lib/loanTerms';
+import { getMonthlyLoanInstallment } from '../../../../lib/monthlyAggregations';
 
 // Use ISR with a 5-minute revalidation period
 export const revalidate = 300; // 5 minutes
@@ -459,6 +461,7 @@ async function getSummary(request: NextRequest, currentUserId: number) {
         id: true,
         amount: true,
         interestRate: true,
+        topUps: topUpTermsQuery(), // terms before / after each top-up (lib/loanTerms)
         interestPercentage: true,
         documentCharge: true,
         repaymentType: true,
@@ -866,6 +869,7 @@ async function getFinancialData(request: NextRequest, currentUserId: number) {
           id: true,
           amount: true,
           interestRate: true,
+          topUps: topUpTermsQuery(), // terms before / after each top-up (lib/loanTerms)
           interestPercentage: true,
           documentCharge: true,
           repaymentType: true,
@@ -1068,6 +1072,7 @@ async function getFinancialData(request: NextRequest, currentUserId: number) {
           id: true,
           amount: true,
           interestRate: true,
+          topUps: topUpTermsQuery(), // terms before / after each top-up (lib/loanTerms)
           interestPercentage: true,
           documentCharge: true,
           repaymentType: true,
@@ -1730,6 +1735,7 @@ async function getUpcomingEventsForDashboard(userId: number, limit: number = 3) 
           interestPercentage: true,
           remainingAmount: true,
           installmentAmount: true,
+          topUps: topUpTermsQuery(), // terms before / after each top-up (lib/loanTerms)
           borrower: {
             select: {
               id: true,
@@ -1822,15 +1828,9 @@ async function getUpcomingEventsForDashboard(userId: number, limit: number = 3) 
           dueDateNormalized.setHours(0, 0, 0, 0);
           const isDueTomorrow = dueDateNormalized.getTime() === tomorrow.getTime();
 
-          // Get the installment amount
-          let installmentAmount = loanAny.installmentAmount || 0;
-
-          // For Reducing Balance loans, calculate interest-only installment if amount is 0
-          if ((loanAny.loanType === 'Reducing Balance' || loanAny.repaymentType === 'Reducing Balance') && installmentAmount === 0) {
-            const interestPercentage = loanAny.interestPercentage || 0;
-            const remainingAmount = loanAny.remainingAmount || 0;
-            installmentAmount = Math.round((remainingAmount * (interestPercentage / 100)) / 12);
-          }
+          // The installment in effect on the due date (Reducing Balance without a fixed installment:
+          // the month's interest on what is outstanding), lib/monthlyAggregations.
+          const installmentAmount = getMonthlyLoanInstallment(loanAny, dueDate);
 
           // Create event object
           const eventObj: any = {
@@ -1985,6 +1985,7 @@ async function getEventsForMonth(userId: number, year: number, month: number) {
           interestPercentage: true,
           remainingAmount: true,
           installmentAmount: true,
+          topUps: topUpTermsQuery(), // terms before / after each top-up (lib/loanTerms)
           borrower: {
             select: {
               id: true,
@@ -2092,17 +2093,12 @@ async function getEventsForMonth(userId: number, year: number, month: number) {
             status = 'Overdue';
           }
 
-          // Get the installment amount for this loan
-          let installmentAmount = loan.installmentAmount || 0;
-
-          // If paid, use the actual amount from repayment
+          // The installment in effect on the due date (Reducing Balance without a fixed installment:
+          // the month's interest on what is outstanding), lib/monthlyAggregations; if paid, the
+          // actual amount from the repayment.
+          let installmentAmount = getMonthlyLoanInstallment(loan, dueDate);
           if (isPaid && repayment && repayment.amount !== undefined) {
             installmentAmount = repayment.amount;
-          } else if ((loan.loanType === 'Reducing Balance' || loan.repaymentType === 'Reducing Balance') && installmentAmount === 0) {
-            // For Reducing Balance loans, calculate interest-only installment if amount is 0
-            const interestPercentage = (loan as any).interestPercentage || 0;
-            const remainingAmount = (loan as any).remainingAmount || 0;
-            installmentAmount = Math.round((remainingAmount * (interestPercentage / 100)) / 12);
           }
 
           // Create event object with type assertion to allow additional properties
@@ -2460,6 +2456,7 @@ async function getFinancialDataForExport(userId: number, startDate: Date, endDat
         id: true,
         amount: true,
         interestRate: true,
+        topUps: topUpTermsQuery(), // terms before / after each top-up (lib/loanTerms)
         interestPercentage: true,
         documentCharge: true,
         repaymentType: true,

@@ -86,6 +86,12 @@ test('loan delete reverses its own document charge', async (t) => {
   disbursementDate.setMonth(disbursementDate.getMonth() - 1);
   disbursementDate.setDate(3);
   disbursementDate.setHours(0, 0, 0, 0);
+  /** Raw fixture writes on protected ledger columns run with the transaction-local maintenance
+   *  switch ("Transaction" is append-only: docs/ledger-rules.md), as a repair script would. */
+  const maintenance = (fn) => prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT set_config('ledger.maintenance', 'on', true)`;
+    return fn(tx);
+  });
   /** Older data: an entry written before the ledger links (no loanId). Raw fixture write. */
   const unlink = (...ids) => prisma.transaction.updateMany({ where: { id: { in: ids } }, data: { loanId: null } });
 
@@ -266,8 +272,8 @@ test('loan delete reverses its own document charge', async (t) => {
       // Same timestamps for both pairs (only possible through imports or hand edits) and both
       // borrowers renamed, so nothing tells the two entries apart.
       const t0 = new Date('2026-01-05T10:00:00.000Z');
-      await prisma.transaction.updateMany({ where: { id: { in: [a.disbursementId, b.disbursementId] } }, data: { createdAt: t0 } });
-      await prisma.transaction.updateMany({ where: { id: { in: [a.chargeId, b.chargeId] } }, data: { createdAt: new Date(t0.getTime() + 1) } });
+      await maintenance((tx) => tx.transaction.updateMany({ where: { id: { in: [a.disbursementId, b.disbursementId] } }, data: { createdAt: t0 } }));
+      await maintenance((tx) => tx.transaction.updateMany({ where: { id: { in: [a.chargeId, b.chargeId] } }, data: { createdAt: new Date(t0.getTime() + 1) } }));
       await prisma.globalMember.update({ where: { id: a.loan.borrowerId }, data: { name: `Twin A2 ${tag}` } });
       await prisma.globalMember.update({ where: { id: b.loan.borrowerId }, data: { name: `Twin B2 ${tag}` } });
       warnings.length = 0;
@@ -286,8 +292,8 @@ test('loan delete reverses its own document charge', async (t) => {
       const c = await o2.createLoan({ borrowerName: `Twin C ${tag}` });
       const d = await o2.createLoan({ borrowerName: `Twin D ${tag}` });
       await unlink(c.chargeId, d.chargeId);
-      await prisma.transaction.updateMany({ where: { id: { in: [c.disbursementId, d.disbursementId] } }, data: { createdAt: t0 } });
-      await prisma.transaction.updateMany({ where: { id: { in: [c.chargeId, d.chargeId] } }, data: { createdAt: new Date(t0.getTime() + 1) } });
+      await maintenance((tx) => tx.transaction.updateMany({ where: { id: { in: [c.disbursementId, d.disbursementId] } }, data: { createdAt: t0 } }));
+      await maintenance((tx) => tx.transaction.updateMany({ where: { id: { in: [c.chargeId, d.chargeId] } }, data: { createdAt: new Date(t0.getTime() + 1) } }));
       await prisma.globalMember.update({ where: { id: c.loan.borrowerId }, data: { name: `Twin C2 ${tag}` } });
       const r2 = await o2.deleteLoan(c.loan.id);
       assert.equal(r2.status, 200);

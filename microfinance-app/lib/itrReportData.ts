@@ -8,6 +8,7 @@
  * No money is calculated here; lib/itrReport.ts does that.
  */
 import prisma from './prisma';
+import { topUpTermsQuery } from './loanTerms';
 import type { ItrReportInput, ItrScope } from './itrReport';
 import { categoryAllowsDirection, isRecordAmountCategory } from './recordAmountCategories';
 
@@ -62,6 +63,8 @@ export async function loadItrReportInput(ownerId: number, { scope, start, endExc
             recoveryPrincipalAtMark: true,
             remainingAmount: true,
             borrower: { select: { name: true } },
+            // The terms before / after each top-up: interest prices each payment on its date (lib/loanTerms).
+            topUps: topUpTermsQuery(),
             // Interest is the difference of cumulative loan profit, so earlier repayments count;
             // later ones cannot change the period.
             repayments: {

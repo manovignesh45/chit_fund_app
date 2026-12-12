@@ -9,6 +9,7 @@ import {
   getMemberContributionForMonth,
   getMonthlyLoanInstallment,
 } from './monthlyAggregations';
+import { hasTopUps, loanPeriodDueDate, type TopUpTermsLike } from './loanTerms';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -41,6 +42,10 @@ export interface LoanLike {
   remainingAmount?: number | null;
   interestPercentage?: number | null;
   repayments: { period: number; amount: number; paymentType?: string; paidDate?: Date | string | null }[];
+  /** With top-ups (lib/loanTerms topUpTermsQuery) each period expects the installment on its due date. */
+  amount?: number | null;
+  interestRate?: number | null;
+  topUps?: readonly TopUpTermsLike[] | null;
 }
 
 export interface ChitFundLike {
@@ -84,15 +89,13 @@ export function agingBucket(days: number): AgingBucket {
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
-export function getLoanInstallment(loan: LoanLike): number {
-  return getMonthlyLoanInstallment(loan);
+/** The loan's installment: the current one, or (with `dueDate`) the one in effect on that date. */
+export function getLoanInstallment(loan: Omit<LoanLike, 'repayments' | 'disbursementDate' | 'duration' | 'repaymentType'> & Partial<LoanLike>, dueDate?: Date): number {
+  return getMonthlyLoanInstallment(loan, dueDate);
 }
 
 export function getLoanDueDate(disbursementDate: Date | string, repaymentType: string, period: number): Date {
-  const d = new Date(disbursementDate);
-  if (repaymentType === 'Weekly') d.setDate(d.getDate() + period * 7);
-  else d.setMonth(d.getMonth() + period);
-  return d;
+  return loanPeriodDueDate(disbursementDate, repaymentType, period);
 }
 
 function buildPeriod(period: number, dueDate: Date, expected: number, paid: number, asOf: Date): DuePeriod {
@@ -123,13 +126,16 @@ export function computeLoanDuePeriods(loan: LoanLike, range: DateRange, asOf: Da
   let recoveryCredit = Math.max(0, loan.repayments.reduce((sum, r) =>
     sum + (r.paidDate && r.paymentType?.startsWith('RECOVERY') ? r.amount : 0), 0));
   const result: DuePeriod[] = [];
+  const topUps = hasTopUps(loan.topUps);
   for (let period = 1; period <= loan.duration; period++) {
     const dueDate = getLoanDueDate(loan.disbursementDate, loan.repaymentType, period);
+    // A loan with top-ups expects the installment in effect on the period's due date (lib/loanTerms).
+    const expected = topUps ? getLoanInstallment(loan, dueDate) : installment;
     const scheduledPaid = paid.get(period) || 0;
-    const credit = Math.min(recoveryCredit, Math.max(0, installment - scheduledPaid));
+    const credit = Math.min(recoveryCredit, Math.max(0, expected - scheduledPaid));
     recoveryCredit -= credit;
     if (dueDate < range.start || dueDate > range.end) continue;
-    const p = buildPeriod(period, dueDate, installment, scheduledPaid + credit, asOf);
+    const p = buildPeriod(period, dueDate, expected, scheduledPaid + credit, asOf);
     if (p.outstanding > 0) result.push(p);
   }
   return result;

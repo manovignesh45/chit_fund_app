@@ -246,26 +246,49 @@ async function chitFundFlow(org, who) {
   const balanceEntry = await prisma.transaction.findFirst({ where: { balanceContributionId: contributionId } });
   assert.ok(balanceEntry, 'the balance payment entry points at the contribution');
 
+  // The fund's live ledger entries (decision D6): the contribution's own entry, its balance
+  // payment and the auction payout. Each gets a reversal; nothing in the ledger is deleted.
+  const originals = await prisma.transaction.findMany({
+    where: { OR: [{ contributionId: contributionId }, { balanceContributionId: contributionId }, { auctionId: snapshot.Auction[0].id }] },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+  });
+  assert.deepEqual(originals.map(o => o.id).sort((a, b) => a - b),
+    [snapshot.Contribution[0].transactionId, balanceEntry.id, snapshot.Auction[0].transactionId].sort((a, b) => a - b), 'three live entries');
+  const links = originals.reduce((n, o) => n + ['contributionId', 'balanceContributionId', 'auctionId'].filter(k => o[k] !== null).length, 0);
+  assert.equal(links, 4);
+
   const del = await call(who, C.DELETE, `${url('delete', fundId)}&reason=${encodeURIComponent('test cleanup')}`, { method: 'DELETE' });
-  assert.equal(del.status, 200); assert.deepEqual(del.json, { success: true });
+  assert.equal(del.status, 200);
+  assert.deepEqual(del.json, { success: true, reversedTransactionIds: originals.map(o => o.id) }, 'reversals in entry order');
   assertAttributed(del, who, 'chitfund.delete', [
     'Contribution DELETE', 'Auction DELETE', ...times(3, 'Member DELETE'), 'AuctionBooking DELETE',
     ...times(3, 'ChitFundFixedAmount DELETE'), 'ChitFund DELETE',
-    // the FKs null the links of the ledger entries, which are kept: contributionId on the
+    // one reversal per live entry (same type, partners and links, amount negated)
+    ...times(3, 'Transaction INSERT'),
+    // then the FKs null the links of the entries and of their reversals: contributionId on the
     // contribution's entry and its balance payment, balanceContributionId on the balance payment,
-    // auctionId on the payout
-    ...times(4, 'Transaction UPDATE'),
+    // auctionId on the payout (4 on the originals, 4 on the reversals)
+    ...times(8, 'Transaction UPDATE'),
   ]);
   assert.ok(del.rows.every(r => r.reason === 'test cleanup'), 'reason recorded');
   for (const [table, rows] of Object.entries(snapshot)) {
     const logged = del.rows.filter(r => r.tableName === table && r.operation === 'DELETE').map(r => r.oldData).sort((a, b) => a.id - b.id);
     assert.deepEqual(logged, rows, `${table}: full oldData kept`);
   }
-  const fk = del.rows.filter(r => r.tableName === 'Transaction' && r.recordId === balanceEntry.id).map(r => r.changedFields[0]).sort();
+  const fk = del.rows.filter(r => r.tableName === 'Transaction' && r.operation === 'UPDATE' && r.recordId === balanceEntry.id).map(r => r.changedFields[0]).sort();
   assert.deepEqual(fk, ['balanceContributionId', 'contributionId']);
-  assert.ok(del.rows.filter(r => r.tableName === 'Transaction').every(r => r.changedFields.length === 1), 'only links change');
+  assert.ok(del.rows.filter(r => r.tableName === 'Transaction' && r.operation === 'UPDATE').every(r => r.changedFields.length === 1), 'only links change');
   assert.equal(await prisma.chitFund.count({ where: { id: fundId } }), 0);
-  assert.ok(await jsonRow('Transaction', balanceEntry.id), 'ledger entries are kept (unchanged behaviour)');
+  for (const o of originals) {
+    const kept = await jsonRow('Transaction', o.id);
+    assert.ok(kept, `entry #${o.id} is kept`);
+    assert.equal(kept.amount, o.amount, `entry #${o.id} keeps its amount`);
+    const rev = await prisma.transaction.findUnique({ where: { reversesId: o.id } });
+    assert.ok(rev, `entry #${o.id} has a reversal`);
+    assert.equal(rev.amount, -o.amount); assert.equal(rev.type, o.type); assert.equal(rev.entryKind, 'REVERSAL');
+    assert.equal(rev.from_partner_id, o.from_partner_id); assert.equal(rev.to_partner_id, o.to_partner_id);
+    assert.equal(rev.date.getTime(), o.date.getTime(), 'dated like the original (decision D1)');
+  }
 }
 
 test('chit fund writes are attributed to the primary admin', async () => {

@@ -324,16 +324,23 @@ model Repayment {
 // More money given on an existing loan, on its own date (lib/ledger postAdjustment with entryKind 'TOPUP').
 // The loan's amount = original amount + its top-ups.
 model LoanTopUp {
-  id            Int      @id @default(autoincrement())
-  loanId        Int
-  amount        Float
-  date          DateTime
-  partnerId     Int?
-  transactionId Int?     @unique
-  note          String?
-  createdById   Int
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  id                        Int      @id @default(autoincrement())
+  loanId                    Int
+  amount                    Float
+  date                      DateTime
+  partnerId                 Int?
+  transactionId             Int?     @unique
+  note                      String?
+  // The loan's terms just before and just after this top-up: lib/loanTerms termsAt prices each
+  // period with the terms in effect on its due date (a Monthly top-up changes interestRate and
+  // installmentAmount). Null only on rows written before these columns existed.
+  previousInterestRate      Float?
+  previousInstallmentAmount Float?
+  newInterestRate           Float?
+  newInstallmentAmount      Float?
+  createdById               Int
+  createdAt                 DateTime @default(now())
+  updatedAt                 DateTime @updatedAt
 
   loan        Loan         @relation(fields: [loanId], references: [id], onDelete: Cascade)
   partner     Partner?     @relation(fields: [partnerId], references: [id])

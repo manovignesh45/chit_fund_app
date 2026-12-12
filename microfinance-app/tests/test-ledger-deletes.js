@@ -10,9 +10,11 @@
 //       app/api/recalculate-balances), and the recalculate-balances route changes no row;
 //   (d) the audit log has the delete, with the reason, on the reversal rows and the record's row;
 //   (e) deleting again is refused cleanly (404) and writes nothing.
-// Also: an entry with a legacy type refuses the delete (409, nothing written); chit fund delete and
-// member removal leave the ledger as it was; parallel loan deletes (the bulk delete) all succeed,
-// one after another under the partner-balance lock, with no drift.
+// Also: an entry with a legacy type refuses the delete (409, nothing written); member removal
+// leaves the ledger as it was; chit fund delete reverses every live entry of the fund's
+// contributions (balance payments included) and auctions (decision D6, net 0 per fund, no drift);
+// parallel loan deletes (the bulk delete) all succeed, one after another under the partner-balance
+// lock, with no drift.
 // Integration only. It exclusively targets the disposable local PostgreSQL instance below
 // (AUDIT_TEST_DB picks the database, made by ~/.cache/chit-fund-ui-standard/make-test-db.sh). It
 // never uses the application DATABASE_URL. Raw-client fixture writes are source='db' audit rows on
@@ -58,6 +60,12 @@ const quiet = async (fn) => {
   console.log = () => {}; console.warn = () => {}; console.error = () => {}; console.time = () => {}; console.timeEnd = () => {};
   try { return await fn(); } finally { [console.log, console.warn, console.error, console.time, console.timeEnd] = saved; }
 };
+/** Raw fixture writes on protected ledger columns ("Transaction" is append-only: docs/ledger-rules.md)
+ *  run with the transaction-local maintenance switch, as a repair script would. */
+const maintenance = (fn) => prisma.$transaction(async (tx) => {
+  await tx.$executeRaw`SELECT set_config('ledger.maintenance', 'on', true)`;
+  return fn(tx);
+});
 const maxAuditId = async () => (await prisma.auditLog.aggregate({ _max: { id: true } }))._max.id ?? 0n;
 
 async function makeOrg(label) {
@@ -310,9 +318,22 @@ test('deletes post reversals: loans, repayments, contributions, auctions, recove
     await assertRefusedAgain(org, del, 'auction');
   });
 
-  await t.test('chit fund delete and member removal leave the ledger as it was', async () => {
-    const added = await call(() => routes.chits.POST(req(chitUrl('add-contribution'), { method: 'POST', body: { memberId: payer.id, month: 3, amount: 10000, paidDate: '2026-03-10' } })));
-    assert.equal(added.status, 201);
+  await t.test('member removal leaves the ledger as it was; chit fund delete reverses the fund\'s live entries (D6)', async () => {
+    const added = await call(() => routes.chits.POST(req(chitUrl('add-contribution'), { method: 'POST', body: { memberId: payer.id, month: 3, amount: 6000, paidDate: '2026-03-10' } })));
+    assert.equal(added.status, 201, JSON.stringify(added.json));
+    const contributionId = added.json.id;
+    for (const [amount, paidDate, partner] of [[1500, '2026-03-15', 'Kavi'], [2500, '2026-03-20', 'Me']]) {
+      const r = await call(() => routes.chits.POST(req(chitUrl('pay-contribution-balance'), { method: 'POST', partner, body: { contributionId, amount, paidDate } })));
+      assert.equal(r.status, 200, JSON.stringify(r.json));
+    }
+    const auction = await call(() => routes.chits.POST(req(chitUrl('add-auction'), { method: 'POST', partner: 'Kavi', body: { winnerId: winner.id, month: 2, amount: 26000, date: '2026-02-20' } })));
+    assert.equal(auction.status, 201, JSON.stringify(auction.json));
+    await createLoan(org, { amount: 900, documentCharge: 0 }); // an unrelated entry in between
+    // One balance payment was already reversed by hand: the fund delete skips it (and its reversal).
+    const payments = await prisma.transaction.findMany({ where: { balanceContributionId: contributionId }, orderBy: { id: 'asc' } });
+    assert.equal(payments.length, 2);
+    await withAudit(org.ctx(), (tx) => reverseEntry(tx, org.owner.id, payments[0].id, 'entered twice'));
+
     // A member with money is not removed; one without is, and no ledger row changes either way.
     const before = await org.ledger();
     const refused = await call(() => routes.chits.DELETE(req(chitUrl('remove-member', `&memberId=${payer.id}`), { method: 'DELETE', reason: 'Left the group' })));
@@ -321,14 +342,61 @@ test('deletes post reversals: loans, repayments, contributions, auctions, recove
     const removed = await call(() => routes.chits.DELETE(req(chitUrl('remove-member', `&memberId=${spare.id}`), { method: 'DELETE', reason: 'Left the group' })));
     assert.equal(removed.status, 200);
     assert.deepEqual(await org.ledger(), before, 'member removal touches no ledger row');
-    // Deleting the fund keeps its entries (unchanged behaviour): nothing is reversed, only the links are nulled.
-    const del = await call(() => routes.chits.DELETE(req(chitUrl('delete'), { method: 'DELETE', reason: 'Fund closed' })));
-    assert.equal(del.status, 200);
-    assert.deepEqual(del.json, { success: true });
-    const after = await org.ledger();
-    assert.deepEqual(after.map((r) => [r.id, r.amount, r.totalBalance, r.partnerBalance]), before.map((r) => [r.id, r.amount, r.totalBalance, r.partnerBalance]));
-    assert.equal(after.find((r) => r.id === added.json.transactionId).contributionId, null);
-    await assertNoDrift(org, 'chit fund delete');
+
+    // The entries linked to this fund's records, live or not (the contribution and auction deleted
+    // in the tests above were reversed then, and their links are NULL now).
+    const fundEntries = await prisma.transaction.findMany({
+      where: { createdById: org.owner.id, OR: [{ contributionId }, { balanceContributionId: contributionId }, { auctionId: auction.json.id }] },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    const live = fundEntries.filter((e) => e.reversesId === null && e.id !== payments[0].id);
+    assert.deepEqual(live.map((e) => e.id).sort((a, b) => a - b),
+      [added.json.transactionId, payments[1].id, auction.json.transactionId].sort((a, b) => a - b), 'live: contribution, second payment, payout');
+
+    const reason = 'Fund closed';
+    const delFund = () => routes.chits.DELETE(req(chitUrl('delete'), { method: 'DELETE', reason }));
+    const del = await call(delFund);
+    assert.equal(del.json.success, true);
+    await assertReversedDelete(org, del, { label: 'chit fund', originalIds: live.map((e) => e.id), action: 'chitfund.delete', reason, recordTable: 'ChitFund', recordId: fund.id });
+    assert.equal(await prisma.chitFund.count({ where: { id: fund.id } }), 0);
+    // The fund's money nets to zero per type (originals, the earlier hand reversal and the new reversals).
+    const ids = fundEntries.map((e) => e.id);
+    const all = await prisma.transaction.findMany({ where: { OR: [{ id: { in: ids } }, { reversesId: { in: ids } }] } });
+    const byType = new Map();
+    for (const row of all) byType.set(row.type, (byType.get(row.type) || 0) + row.amount);
+    assert.ok(byType.size >= 2);
+    for (const [type, sum] of byType) assert.equal(Math.round(sum * 100) / 100, 0, `fund ${type} nets to zero`);
+    assert.ok(all.every((row) => row.contributionId === null && row.balanceContributionId === null && row.auctionId === null), 'links nulled by the FKs');
+    await assertRecalcNoop(org, 'chit fund delete');
+    await assertRefusedAgain(org, delFund, 'chit fund');
+  });
+
+  await t.test('chit fund delete: no entries reverses nothing; a legacy entry type refuses (409) and writes nothing', async () => {
+    const makeFund = (name) => prisma.chitFund.create({ data: { name: `${name} ${tag}`, totalAmount: 20000, monthlyContribution: 10000, duration: 2, membersCount: 2, startDate: new Date('2026-01-01'), createdById: org.owner.id } });
+    const empty = await makeFund('Empty fund');
+    const ledgerBefore = (await org.ledger()).length;
+    const r = await call(() => routes.chits.DELETE(req(`/api/chit-funds/consolidated?action=delete&id=${empty.id}`, { method: 'DELETE', reason: 'Created by mistake' })));
+    assert.equal(r.status, 200, JSON.stringify(r.json));
+    assert.deepEqual(r.json, { success: true, reversedTransactionIds: [] });
+    assert.equal((await org.ledger()).length, ledgerBefore);
+
+    const old = await makeFund('Old fund');
+    const m = await prisma.member.create({ data: { globalMemberId: (await person('Old payer')).id, chitFundId: old.id, contribution: 10000 } });
+    const c = await call(() => routes.chits.POST(req(`/api/chit-funds/consolidated?action=add-contribution&id=${old.id}`, { method: 'POST', body: { memberId: m.id, month: 1, amount: 10000, paidDate: '2026-01-10' } })));
+    assert.equal(c.status, 201, JSON.stringify(c.json));
+    const { type: currentType } = await prisma.transaction.findUnique({ where: { id: c.json.transactionId } });
+    await maintenance((tx) => tx.transaction.update({ where: { id: c.json.transactionId }, data: { type: 'chit_contribution' } })); // legacy data shape
+    const before = await org.ledger();
+    const refused = await call(() => routes.chits.DELETE(req(`/api/chit-funds/consolidated?action=delete&id=${old.id}`, { method: 'DELETE', reason: 'Old fund cleanup' })));
+    assert.equal(refused.status, 409, JSON.stringify(refused.json));
+    assert.match(refused.json.error, /Cannot delete chit fund "Old fund/);
+    assert.match(refused.json.error, new RegExp(`#${c.json.transactionId} \\(chit_contribution\\)`));
+    assert.deepEqual(refused.rows.filter((x) => x.source !== 'system'), [], 'nothing written');
+    assert.deepEqual(await org.ledger(), before);
+    assert.equal(await prisma.chitFund.count({ where: { id: old.id } }), 1, 'the fund is kept');
+    await maintenance((tx) => tx.transaction.update({ where: { id: c.json.transactionId }, data: { type: currentType } }));
+    const ok = await call(() => routes.chits.DELETE(req(`/api/chit-funds/consolidated?action=delete&id=${old.id}`, { method: 'DELETE', reason: 'Old fund cleanup' })));
+    await assertReversedDelete(org, ok, { label: 'chit fund after the type fix', originalIds: [c.json.transactionId], action: 'chitfund.delete', reason: 'Old fund cleanup', recordTable: 'ChitFund', recordId: old.id });
   });
 
   await t.test('recovery receipt undo (reverse) posts a reversal', async () => {
@@ -356,7 +424,7 @@ test('deletes post reversals: loans, repayments, contributions, auctions, recove
 
   await t.test('an entry with a legacy type refuses the delete (409) and writes nothing', async () => {
     const a = await createLoan(org, { amount: 6000, documentCharge: 0 });
-    await prisma.transaction.update({ where: { id: a.disbursementId }, data: { type: 'loan_given' } }); // pre-2025 data shape
+    await maintenance((tx) => tx.transaction.update({ where: { id: a.disbursementId }, data: { type: 'loan_given' } })); // pre-2025 data shape
     const before = await org.ledger();
     const r = await call(loanDelete(a.loan.id, 'Old loan cleanup'));
     assert.equal(r.status, 409, JSON.stringify(r.json));
@@ -366,7 +434,7 @@ test('deletes post reversals: loans, repayments, contributions, auctions, recove
     assert.deepEqual(await org.ledger(), before);
     assert.equal(await prisma.loan.count({ where: { id: a.loan.id } }), 1, 'the loan is kept');
     // Put it back so the rest of the ledger replays with the normal rules.
-    await prisma.transaction.update({ where: { id: a.disbursementId }, data: { type: 'LOAN_DISBURSEMENT' } });
+    await maintenance((tx) => tx.transaction.update({ where: { id: a.disbursementId }, data: { type: 'LOAN_DISBURSEMENT' } }));
   });
 
   await t.test('ledger refusals map to HTTP statuses; an already reversed entry is skipped by record deletes', async () => {

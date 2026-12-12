@@ -32,6 +32,8 @@
 //      (test fails), and `dead: true` entries must have no callers outside other dead code.
 //   5. Every app/api route file that exports POST/PUT/PATCH/DELETE and writes an audited model
 //      (directly or through a lib function that does) must import from lib/audit.
+//   6. Ledger gate (bottom of this file): app code never deletes ledger entries ("Transaction") or
+//      changes their money columns; known balance / category / link writers are in LEDGER_ALLOWLIST.
 // Limits: textual analysis (comments, JSX text and literals are masked with the TypeScript parser, brackets matched); dynamic
 // model access (prisma[model]) and SQL built at runtime are not seen. The integration suites
 // (run-audit-suite.sh + test-audit-no-db-source.js) back this up at runtime.
@@ -633,4 +635,143 @@ test('dead-code allowlist entries have no live callers', () => {
 
 test('mutating routes that write audited models import lib/audit', () => {
   assert.deepEqual(gate.routeProblems, []);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Ledger gate (plan: ~/.claude/plans/ledger-corrections-plan.md, section 3.5 and Phase 4;
+// docs/ledger-rules.md). The ledger ("Transaction") is append-only for money: a correction is a
+// new entry (lib/ledger reverseEntry / postAdjustment / postLoanTopUp). The database refuses the
+// rest (ledger_transaction_guard); this static check finds such code before it ships. In app/
+// and lib/ it fails on:
+//   - <client>.transaction.delete / deleteMany / upsert (no allowlist: never allowed);
+//   - <client>.transaction.update / updateMany not named in LEDGER_ALLOWLIST, or whose `data`
+//     is not an object literal, or sets a column the entry does not list, or any protected column;
+//   - a nested write through a relation to Transaction (e.g. loan.update({ data: { transaction:
+//     { update | upsert | delete | deleteMany | updateMany } } })), and the relation forms of the
+//     protected columns (createdBy / fromPartner / toPartner / reverses / reversedBy) inside a
+//     transaction.update;
+//   - raw SQL that runs UPDATE / DELETE FROM / TRUNCATE on "Transaction".
+// ---------------------------------------------------------------------------------------------
+
+/** Columns of a posted entry that never change (the DB guard refuses them too). */
+const LEDGER_PROTECTED = ['amount', 'type', 'date', 'createdById', 'createdAt', 'reversesId', 'entryKind',
+  'from_partner_id', 'to_partner_id', 'from_partner', 'to_partner',
+  // relation forms of the same columns
+  'createdBy', 'fromPartner', 'toPartner', 'reverses', 'reversedBy'];
+
+/** Known ledger UPDATE paths, by file + enclosing function + write, with the only columns they may set. */
+const LEDGER_ALLOWLIST = [
+  { file: 'lib/balanceCalculator.ts', fn: 'recalculateBalancesAfterDeletion', write: 'transaction.update', columns: ['partnerBalance', 'totalBalance'],
+    reason: 'running-balance replay: stored balances only (derived columns, free under the guard)' },
+  { file: 'lib/balanceCalculator.ts', fn: 'recalculateAllBalances', write: 'transaction.update', columns: ['partnerBalance', 'totalBalance'],
+    reason: 'running-balance replay: stored balances only' },
+  { file: 'app/api/recalculate-balances/route.ts', fn: 'POST', write: 'transaction.update', columns: ['partnerBalance', 'totalBalance'],
+    reason: 'admin repair tool "Recalculate balances": stored balances only' },
+  { file: 'app/api/transactions/classify/route.ts', fn: 'PATCH', write: 'transaction.updateMany', columns: ['category'],
+    reason: 'tax-report classification of Record Amount entries: category only' },
+  { file: 'lib/ledger/edits.ts', fn: 'correctLoanLedger', write: 'transaction.update', columns: ['loanId'],
+    reason: 'links an older, unlinked document charge entry to its loan before correcting it (a link, not a money column)' },
+];
+
+/** Relation fields (any model) whose target is Transaction, from prisma/schema.prisma. */
+function transactionRelationFields() {
+  const schema = fs.readFileSync(path.join(APP_ROOT, 'prisma', 'schema.prisma'), 'utf8');
+  const names = new Set();
+  for (const m of schema.matchAll(/^model\s+\w+\s*\{([\s\S]*?)^\}/gm)) {
+    for (const line of m[1].split('\n')) {
+      const f = /^\s*([A-Za-z_]\w*)\s+Transaction(\[\]|\?)?(\s|$)/.exec(line);
+      if (f) names.add(f[1]);
+    }
+  }
+  return [...names];
+}
+
+function ledgerGate(files, relationFields = transactionRelationFields()) {
+  const scanner = createScanner(files);
+  const results = scanner.analyze();
+  const violations = [];
+  const allowed = [];
+  const used = new Set();
+  const at = (file, pos) => `${file.key}:${lineOf(file.src, pos)} ${(namedFunctionAt(file, pos) || { name: '<module>' }).name}()`;
+
+  for (const r of results.filter((x) => x.model === 'transaction')) {
+    const where = `${r.file.key}:${r.line} ${r.fn}() ${r.receiver}.${r.write}`;
+    if (['delete', 'deleteMany', 'upsert'].includes(r.method)) {
+      violations.push(`${where}: ledger entries are never deleted or upserted; post a reversal (lib/ledger reverseEntry / reverseRecordEntries)`);
+      continue;
+    }
+    if (!['update', 'updateMany'].includes(r.method)) continue;
+    const entry = LEDGER_ALLOWLIST.find((e) => e.file === r.file.key && e.fn === r.fn && e.write === r.write);
+    if (r.data === null) { violations.push(`${where}: \`data\` is not an object literal, so its columns cannot be checked`); continue; }
+    const protectedKeys = r.data.filter((k) => LEDGER_PROTECTED.includes(k));
+    if (protectedKeys.length) { violations.push(`${where}: changes protected ledger column(s) ${protectedKeys.join(', ')}; post a reversal or an adjustment instead`); continue; }
+    if (!entry) { violations.push(`${where}: ledger update not in LEDGER_ALLOWLIST (sets ${r.data.join(', ')}); add it with a reason if it only sets free columns`); continue; }
+    const extra = r.data.filter((k) => !entry.columns.includes(k));
+    if (extra.length) { violations.push(`${where}: allowlisted for ${entry.columns.join(', ')} but also sets ${extra.join(', ')}`); continue; }
+    used.add(entry);
+    allowed.push({ where, entry });
+  }
+
+  for (const file of files) {
+    // nested writes through a relation to Transaction
+    if (relationFields.length) {
+      const re = new RegExp(String.raw`(?<![\w$.])(${relationFields.join('|')})\s*:\s*\{\s*(update|updateMany|upsert|delete|deleteMany)\b`, 'g');
+      let m;
+      while ((m = re.exec(file.masked))) violations.push(`${at(file, m.index)}: nested ${m[1]}.${m[2]} writes ledger entries through a relation`);
+    }
+    // raw SQL on "Transaction"
+    const rawRe = /(\(\s*[A-Za-z_$][\w$]*\s+as\s+[^()]*\)|[A-Za-z_$][\w$]*)\s*\.\s*\$(executeRaw|executeRawUnsafe|queryRaw|queryRawUnsafe)\b\s*(\(|`)/g;
+    let m;
+    while ((m = rawRe.exec(file.masked))) {
+      const start = m.index + m[0].length - 1;
+      let end;
+      if (m[3] === '(') end = file.pairs.get(start) ?? start + 2000;
+      else { end = start + 1; while (end < file.src.length && file.src[end] !== '`') { if (file.src[end] === '\\') end++; end++; } }
+      const sql = file.src.slice(start, end + 1);
+      const T = String.raw`(?:"?public"?\.)?"?Transaction"?(?![\w$])`;
+      if (new RegExp(String.raw`\b(?:UPDATE(?:\s+ONLY)?|DELETE\s+FROM(?:\s+ONLY)?)\s+${T}`, 'i').test(sql)
+        || new RegExp(String.raw`\bTRUNCATE\b[^;]*?${T}`, 'i').test(sql)) {
+        violations.push(`${at(file, m.index)}: raw SQL updates, deletes or truncates "Transaction"`);
+      }
+    }
+  }
+
+  const stale = LEDGER_ALLOWLIST.filter((e) => !used.has(e)).map((e) => `${e.file} ${e.fn} ${e.write}: no matching ledger update found (remove or update the entry)`);
+  return { violations, allowed, stale };
+}
+
+test('ledger gate self-test: refused and allowed patterns', () => {
+  const files = virtualFiles({
+    'lib/balanceCalculator.ts': `import prisma from './prisma';
+      export async function recalculateAllBalances() { await prisma.transaction.update({ where: { id: 1 }, data: { partnerBalance: 1, totalBalance: 2 } }); }`,
+    'lib/bad.ts': `import prisma from './prisma';
+      export async function a(tx: any) { await tx.transaction.delete({ where: { id: 1 } }); }
+      export async function b(tx: any) { await tx.transaction.deleteMany({ where: { loanId: 1 } }); }
+      export async function c(tx: any) { await tx.transaction.update({ where: { id: 1 }, data: { amount: 5 } }); }
+      export async function d(tx: any) { await tx.transaction.updateMany({ where: { id: 1 }, data: { note: 'x' } }); }
+      export async function e(tx: any, data: any) { await tx.transaction.update({ where: { id: 1 }, data }); }
+      export async function f(tx: any) { await tx.transaction.upsert({ where: { id: 1 }, create: {}, update: {} }); }
+      export async function g(tx: any) { await tx.loan.update({ where: { id: 1 }, data: { transaction: { update: { amount: 1 } } } }); }
+      export async function h(tx: any) { await tx.$executeRaw\`DELETE FROM "Transaction" WHERE id = 1\`; }
+      export async function i(tx: any) { await tx.$executeRawUnsafe('TRUNCATE "Loan", "Transaction" CASCADE'); }
+      export async function j(tx: any) { await tx.transaction.update({ where: { id: 1 }, data: { fromPartner: { connect: { id: 2 } } } }); }
+      export async function k(tx: any) { await tx.$executeRaw\`UPDATE "Transaction" SET amount = 1\`; }
+      // tx.transaction.delete({ where: { id: 1 } })  <- comment, ignored
+      export async function ok(tx: any) { await tx.transaction.create({ data: { amount: 1 } }); await tx.$queryRaw\`SELECT * FROM "Transaction"\`; }`,
+  });
+  const gate = ledgerGate(files, ['transaction', 'transactions']);
+  const fns = gate.violations.map((v) => /^lib\/bad\.ts:\d+ (\w+)\(\)/.exec(v)?.[1] ?? v).sort();
+  assert.deepEqual(fns, ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k']);
+  assert.match(gate.violations.find((v) => / c\(\)/.test(v)), /protected ledger column\(s\) amount/);
+  assert.match(gate.violations.find((v) => / d\(\)/.test(v)), /not in LEDGER_ALLOWLIST/);
+  assert.equal(gate.allowed.length, 1);
+});
+
+test('ledger gate: app code never deletes ledger entries or changes their money columns', () => {
+  const relations = transactionRelationFields();
+  assert.ok(relations.includes('transaction') && relations.includes('reverses'), `relation fields to Transaction: ${relations.join(', ')}`);
+  const gate = ledgerGate(files, relations);
+  for (const a of gate.allowed) console.log(`#   ledger allowlisted: ${a.where} (${a.entry.columns.join(', ')}) - ${a.entry.reason}`);
+  assert.deepEqual(gate.violations, [], 'ledger writes: post a reversal / adjustment (lib/ledger) instead; see docs/ledger-rules.md');
+  assert.deepEqual(gate.stale, []);
 });

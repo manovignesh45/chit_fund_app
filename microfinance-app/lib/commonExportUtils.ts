@@ -5,6 +5,7 @@ import * as XLSX from 'xlsx';
 import prisma from './prisma';
 import { calculateTotalLoanProfit, calculateTotalChitFundProfitUpToCurrentMonth } from './financialUtils';
 import { calculatePeriodFinancialMetrics, createPeriodRange, loanCashGiven } from './centralizedFinancialCalculations';
+import { topUpTermsQuery } from './loanTerms';
 
 // Helper function to format date consistently
 function formatDate(date: Date | string): string {
@@ -199,6 +200,7 @@ export async function getFinancialDataForExport(userId: number, startDate: Date,
         remainingAmount: true,
         status: true,
         disbursementDate: true,
+        topUps: topUpTermsQuery(), // terms before / after each top-up (lib/loanTerms)
         repayments: {
           select: {
             id: true,

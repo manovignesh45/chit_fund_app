@@ -33,6 +33,7 @@ import {
   round2,
   weeklyRemainingFromPayments,
 } from "../../../../lib/loanTopUp";
+import { businessDay, termsForPeriod, termsForRepayment, topUpTermsQuery } from "../../../../lib/loanTerms";
 
 /** ₹30,000 for whole rupees, ₹30,000.50 when there are paise. */
 function noteMoney(value: number): string {
@@ -470,10 +471,11 @@ async function getLoanDetail(
       include: {
         borrower: true,
         repayments: { select: { amount: true, paymentType: true, paidDate: true, period: true, principalComponent: true, interestComponent: true } },
-        // Money given later (decision D3), newest last; the loan amount already includes them.
+        // Money given later (decision D3), newest last; the loan amount already includes them. With
+        // the terms before / after each one, so profit prices every payment on its date (lib/loanTerms).
         topUps: {
-          select: { id: true, amount: true, date: true, note: true, createdAt: true, transactionId: true, partner: { select: { id: true, name: true } } },
-          orderBy: [{ date: "asc" }, { id: "asc" }],
+          select: { ...topUpTermsQuery().select, note: true, createdAt: true, transactionId: true, partner: { select: { id: true, name: true } } },
+          orderBy: topUpTermsQuery().orderBy,
         },
         _count: {
           select: { repayments: true },
@@ -620,6 +622,8 @@ async function getPaymentSchedules(
         repayments: {
           orderBy: { paidDate: "asc" },
         },
+        // Each period shows the installment / interest in effect on its due date (lib/loanTerms).
+        topUps: topUpTermsQuery(),
       },
     });
 
@@ -655,8 +659,6 @@ async function getPaymentSchedules(
     const disbursementDate = new Date(loan.disbursementDate);
     const repaymentType = loan.repaymentType;
     const duration = loan.duration;
-    const installmentAmount = loan.installmentAmount;
-    const interestRate = loan.interestRate;
     const restoredDues = loan.nonRecoverableAt && loan.status === 'Active'
       ? new Map(computeLoanDuePeriods(loan, { start: new Date(0), end: getLoanDueDate(loan.disbursementDate, loan.repaymentType, loan.duration) }).map(p => [p.period, p]))
       : null;
@@ -686,6 +688,8 @@ async function getPaymentSchedules(
 
       // Check if this period has been paid
       const repayment = repaymentsByPeriod.get(period);
+      // The terms in effect on this period's due date (the loan's current terms when it has no top-ups).
+      const { installmentAmount, interestRate } = termsForPeriod(loan, loan.topUps, period);
 
       const recoveryCovered = restoredDues && !restoredDues.has(period) && !repayment;
       const isPaid = !!repayment || !!recoveryCovered;
@@ -1323,7 +1327,8 @@ async function addRepayment(request: NextRequest, id: number, currentUserId: num
       // Fetch the loan first to get its current state and borrower info
       const loan = await tx.loan.findUnique({
         where: { id: loanId },
-        include: { borrower: true },
+        // topUps: the terms in effect on each period's date (lib/loanTerms).
+        include: { borrower: true, topUps: topUpTermsQuery() },
       });
 
       if (!loan || loan.createdById !== currentUserId) {
@@ -1392,7 +1397,7 @@ async function addRepayment(request: NextRequest, id: number, currentUserId: num
         newRemainingAmount = Math.max(0, loan.remainingAmount - principalReduction);
       
         console.log(`Reducing Balance Calculation: Principal=${loan.remainingAmount}, Interest=${calculatedInterest}, Reduction=${principalReduction}, NewPrincipal=${newRemainingAmount}`);
-      } else if (loan.loanType === "Weekly" && await tx.loanTopUp.count({ where: { loanId } }) > 0) {
+      } else if (loan.loanType === "Weekly" && loan.topUps.length > 0) {
         // A weekly loan with top-ups: its amount grew after some weeks were paid, so the period
         // ratio below no longer applies; weekly loans charge no interest, so every payment is principal.
         newRemainingAmount = weeklyRemainingFromPayments(loan.amount, allRepayments);
@@ -1405,9 +1410,11 @@ async function addRepayment(request: NextRequest, id: number, currentUserId: num
         // For monthly loans: any amount paid above the fixed interest reduces the principal directly.
         // This correctly handles overpayments (e.g., paying 18800 when EMI is 2800 with 800 interest
         // should reduce principal by 18000, not just 2000).
-        const principalReduction = Math.max(0, paymentAmount - (loan.interestRate || 0));
+        // The fixed interest is the one in effect for this payment (a top-up changes it from its date).
+        const interest = termsForRepayment(loan, loan.topUps, { period, paidDate: transactionDate }).interestRate;
+        const principalReduction = Math.max(0, paymentAmount - interest);
         newRemainingAmount = Math.max(0, loan.remainingAmount - principalReduction);
-        console.log(`Monthly Loan Calculation: PreviousPrincipal=${loan.remainingAmount}, Payment=${paymentAmount}, Interest=${loan.interestRate}, PrincipalReduction=${principalReduction}, NewPrincipal=${newRemainingAmount}`);
+        console.log(`Monthly Loan Calculation: PreviousPrincipal=${loan.remainingAmount}, Payment=${paymentAmount}, Interest=${interest}, PrincipalReduction=${principalReduction}, NewPrincipal=${newRemainingAmount}`);
       }
     
       const updatedDuration = paymentType === "INTEREST_ONLY" ? loan.duration + 1 : loan.duration;
@@ -1686,6 +1693,7 @@ async function topUpLoan(request: NextRequest, id: number, currentUserId: number
         include: {
           borrower: { select: { name: true } },
           repayments: { select: { period: true, amount: true, paymentType: true, paidDate: true, principalComponent: true } },
+          topUps: topUpTermsQuery(),
         },
       });
       if (!loan || loan.createdById !== currentUserId) throw new PublicError("Loan not found", 404);
@@ -1698,6 +1706,11 @@ async function topUpLoan(request: NextRequest, id: number, currentUserId: number
       if (utcDay(date) < utcDay(loan.disbursementDate)) {
         throw new PublicError("The top-up date cannot be before the disbursement date.", 400);
       }
+      // Each top-up stores the terms just before it, so top-ups are recorded in date order.
+      const lastTopUp = loan.topUps[loan.topUps.length - 1];
+      if (lastTopUp && businessDay(date) < businessDay(lastTopUp.date)) {
+        throw new PublicError("The top-up date cannot be before the loan's latest top-up.", 400);
+      }
 
       let plan;
       try {
@@ -1707,6 +1720,7 @@ async function topUpLoan(request: NextRequest, id: number, currentUserId: number
           topUpAmount: amount,
           interestRate: optionalNumber(body?.interestRate),
           installmentAmount: optionalNumber(body?.installmentAmount),
+          date,
         });
       } catch (error) {
         if (error instanceof TopUpError) throw new PublicError(error.message, error.status);
@@ -1716,14 +1730,17 @@ async function topUpLoan(request: NextRequest, id: number, currentUserId: number
       const label = `loan #${id} (${loan.borrower?.name ?? "borrower"})`;
       const { entry, topUp } = await postLoanTopUp(tx, currentUserId, {
         loanId: id, label, amount: round2(amount), date, partner: { id: partner.id, name: partner.name }, note,
+        previousTerms: { interestRate: loan.interestRate, installmentAmount: loan.installmentAmount },
+        newTerms: { interestRate: plan.kind === "monthly" ? plan.interestRate : loan.interestRate, installmentAmount: plan.installmentAmount },
       });
 
       const terms = {
         ...loan,
         amount: plan.newAmount,
         remainingAmount: plan.newRemaining,
-        interestRate: plan.interestRate,
+        interestRate: plan.kind === "monthly" ? plan.interestRate : loan.interestRate,
         installmentAmount: plan.installmentAmount,
+        topUps: [...loan.topUps, topUp],
       };
       const { overdueAmount, missedPayments } = computeOverdueFromRepayments(terms, loan.repayments);
       const nextPaymentDate = computeNextPaymentDate(terms);
@@ -1976,13 +1993,13 @@ async function deleteRepayment(request: NextRequest, id: number, currentUserId: 
           ).size;
 
           let newRemainingAmount: number;
-          const topUps = await tx.loanTopUp.findMany({ where: { loanId }, select: { amount: true, date: true } });
+          const topUps = await tx.loanTopUp.findMany({ where: { loanId }, ...topUpTermsQuery() });
           if (topUps.length > 0) {
               // A loan with top-ups: its amount grew part-way, so the from-scratch rules below (which
               // spread the whole amount over every period) do not apply. Weekly: no interest, every
               // payment is principal. Reducing balance: replay the history in date order. Monthly:
-              // give back the principal part of the deleted payment (its interest at the loan's
-              // current monthly interest; the interest before a top-up is not stored).
+              // give back the principal part of the deleted payment (its amount less the monthly
+              // interest in effect for it: the terms on its date, lib/loanTerms).
               const kind = loanKind(currentLoan);
               if (kind === "weekly") {
                   newRemainingAmount = weeklyRemainingFromPayments(currentLoan.amount, remainingRepayments);
@@ -1992,7 +2009,7 @@ async function deleteRepayment(request: NextRequest, id: number, currentUserId: 
               } else {
                   const principalBack = repaymentToDelete.paymentType === "interestOnly"
                       ? 0
-                      : Math.max(0, repaymentToDelete.amount - (currentLoan.interestRate || 0));
+                      : Math.max(0, repaymentToDelete.amount - termsForRepayment(currentLoan, topUps, repaymentToDelete).interestRate);
                   newRemainingAmount = round2(Math.min(currentLoan.amount, currentLoan.remainingAmount + principalBack));
               }
           } else if (currentLoan.loanType === "Weekly") {
@@ -2031,7 +2048,7 @@ async function deleteRepayment(request: NextRequest, id: number, currentUserId: 
 
           // Same inputs the pre-transaction code used: the loan as it was before this update, plus the remaining repayments.
           const nextPaymentDate = computeNextPaymentDate({ ...currentLoan, repayments: remainingRepayments });
-          const { overdueAmount, missedPayments } = computeOverdueFromRepayments(currentLoan, remainingRepayments);
+          const { overdueAmount, missedPayments } = computeOverdueFromRepayments({ ...currentLoan, topUps }, remainingRepayments);
 
           // Save the recalculated loan state in the same transaction.
           await tx.loan.update({

@@ -364,10 +364,11 @@ export const chitFundWrites = {
   update: (id: number, body: ChitFundBody) => apiFetch<ChitFundRecord>(consolidated('update', id), { method: 'PUT', body }),
   /**
    * DELETE with no body; `reason` (required, 5+ characters) goes in `?reason=`. Deletes the
-   * fund's members, contributions and auctions too.
+   * fund's members, contributions and auctions too, after reversing their live ledger entries
+   * (`reversedTransactionIds`: the entries reversed). 409 when an entry has an old type.
    */
   remove: (id: number, reason: string) =>
-    apiFetch<{ success?: boolean }>(`${consolidated('delete', id)}${withReason(reason)}`, { method: 'DELETE' }),
+    apiFetch<{ success?: boolean; reversedTransactionIds?: number[] }>(`${consolidated('delete', id)}${withReason(reason)}`, { method: 'DELETE' }),
   /** Body `{ globalMemberId, contribution }`, as the assign-member page always built it. */
   addMember: (id: number, body: { globalMemberId: number; contribution: number }) =>
     apiFetch<unknown>(consolidated('add-member', id), { method: 'POST', body }),

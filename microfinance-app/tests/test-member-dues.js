@@ -26,8 +26,10 @@ function load(file, mocks = {}, globals = {}) {
 }
 const json = (v) => JSON.stringify(v);
 
-const tracker = load("lib/duesTracker.ts", { "./monthlyAggregations": load("lib/monthlyAggregations.ts") });
-const duesAccounts = load("lib/duesAccounts.ts", { "./duesTracker": tracker });
+// lib/loanTerms (top-up terms by date, Phase 4b) is pure; duesTracker, monthlyAggregations and duesAccounts import it.
+const loanTerms = load("lib/loanTerms.ts", { "./fiscalPeriods": load("lib/fiscalPeriods.ts") });
+const tracker = load("lib/duesTracker.ts", { "./monthlyAggregations": load("lib/monthlyAggregations.ts", { "./loanTerms": loanTerms }), "./loanTerms": loanTerms });
+const duesAccounts = load("lib/duesAccounts.ts", { "./duesTracker": tracker, "./loanTerms": loanTerms });
 const listTypes = load("lib/list/types.ts");
 const listServer = load("lib/list/server.ts", { "./types": listTypes });
 
@@ -117,6 +119,7 @@ const fakeDb = {
     "../../../../lib/auth": { getCurrentUserId: async () => 7, getActorUserId: async () => 7 },
     "../../../../lib/notifications": {},
     "../../../../lib/paymentSchedule": {},
+    "../../../../lib/loanTerms": loanTerms,
     "../../../../lib/duesTracker": tracker,
     "../../../../lib/duesAccounts": duesAccounts,
     "../../../../lib/list/server": listServer,

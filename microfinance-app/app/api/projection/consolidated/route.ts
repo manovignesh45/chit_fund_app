@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { topUpTermsQuery } from '../../../../lib/loanTerms';
 import prisma from '../../../../lib/prisma';
 import { getCurrentUserId } from '../../../../lib/auth';
 import { getCurrentTotalBalance, getTotalBalanceAsOf } from '../../../../lib/balanceCalculator';
@@ -76,6 +77,8 @@ export async function GET(request: NextRequest) {
             repayments: {
               select: { period: true, amount: true, paidDate: true, paymentType: true },
             },
+            // Each period expects the installment in effect on its due date (lib/loanTerms).
+            topUps: topUpTermsQuery(),
           },
         }),
         prisma.chitFund.findMany({

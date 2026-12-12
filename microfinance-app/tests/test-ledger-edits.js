@@ -156,6 +156,8 @@ const monthsAgo = (n, day = 4) => {
   return d;
 };
 const today = () => `${new Date().toISOString().slice(0, 10)}`;
+const isoDay = (d) => d.toISOString().slice(0, 10);
+const daysAfter = (d, n) => new Date(d.getTime() + n * 86400000);
 
 async function createLoan(org, { amount = 30000, documentCharge = 0, interestRate = 900, duration = 10, loanType = 'Monthly', interestPercentage, installmentAmount, disbursementDate = monthsAgo(3), partner = 'Me' } = {}) {
   const repaymentType = loanType;
@@ -264,7 +266,9 @@ test('loan top-ups (D3): monthly, weekly, reducing balance', async (t) => {
     await assertNothingWritten(org, await topUp(org, loan.id, { amount: -5, date: today(), note: 'More money' }), 'negative amount', 400);
 
     const note = 'Borrower needed 10,000 more for the shop';
-    const r = await topUp(org, loan.id, { amount: 10000, date: today(), note });
+    // Dated after period 2's due date and before period 3's, so every unpaid period is due after it
+    // (an unpaid period due on or before a top-up keeps the old installment, lib/loanTerms).
+    const r = await topUp(org, loan.id, { amount: 10000, date: isoDay(monthsAgo(1, 10)), note });
     assert.equal(r.status, 201, JSON.stringify(r.json));
     const app = assertAudit(r, { label: 'monthly top-up', action: 'loan.topup', reason: note });
     assert.ok(app.some((x) => x.tableName === 'LoanTopUp' && x.operation === 'INSERT'), 'LoanTopUp insert logged');
@@ -288,7 +292,7 @@ test('loan top-ups (D3): monthly, weekly, reducing balance', async (t) => {
     // The next repayment follows the new terms: principal = payment − new interest.
     await repay(org, loan.id, 3, 5450);
     assert.equal((await prisma.loan.findUnique({ where: { id: loan.id } })).remainingAmount, 29750);
-    // Deleting a repayment after the top-up gives back its principal at the current interest.
+    // Deleting a repayment after the top-up gives back its principal at the interest in effect for it (new terms).
     const p3 = await prisma.repayment.findFirst({ where: { loanId: loan.id, period: 3 } });
     const del = await org.call(() => routes.loans.DELETE(org.req(`/api/loans/consolidated?action=delete-repayment&id=${loan.id}`, { method: 'DELETE', body: { repaymentId: p3.id }, reason: 'Entered on the wrong day' })));
     assert.equal(del.status, 200, JSON.stringify(del.json));
@@ -307,7 +311,8 @@ test('loan top-ups (D3): monthly, weekly, reducing balance', async (t) => {
     assert.equal(loan.installmentAmount, 1000);
     await repay(org, loan.id, 1, 1000);
     await repay(org, loan.id, 2, 1000);
-    const r = await topUp(org, loan.id, { amount: 5000, date: today(), note: 'Extra stock money', interestRate: 777 });
+    // Dated after week 2's due date (disbursement + 14 days): weeks 3.. are due after it.
+    const r = await topUp(org, loan.id, { amount: 5000, date: isoDay(daysAfter(monthsAgo(1), 15)), note: 'Extra stock money', interestRate: 777 });
     assert.equal(r.status, 201, JSON.stringify(r.json));
     assertAudit(r, { label: 'weekly top-up', action: 'loan.topup', reason: 'Extra stock money' });
     const updated = await assertLoanTally(loan.id, 'weekly top-up');
@@ -321,7 +326,8 @@ test('loan top-ups (D3): monthly, weekly, reducing balance', async (t) => {
     const loan = await createLoan(org, { loanType: 'Reducing Balance', amount: 12000, interestRate: 0, interestPercentage: 12, duration: 12, disbursementDate: monthsAgo(2) });
     await repay(org, loan.id, 1, 1120, monthsAgo(1));
     assert.equal((await prisma.loan.findUnique({ where: { id: loan.id } })).remainingAmount, 11000);
-    const r = await topUp(org, loan.id, { amount: 6000, date: today(), note: 'Medical expenses', interestRate: 50 });
+    // Dated after month 1's due date and before month 2's.
+    const r = await topUp(org, loan.id, { amount: 6000, date: isoDay(monthsAgo(1, 10)), note: 'Medical expenses', interestRate: 50 });
     assert.equal(r.status, 201, JSON.stringify(r.json));
     const updated = await assertLoanTally(loan.id, 'reducing top-up');
     assert.deepEqual([updated.amount, updated.remainingAmount, updated.interestRate, updated.installmentAmount], [18000, 17000, 0, 1715.45]);
@@ -331,6 +337,65 @@ test('loan top-ups (D3): monthly, weekly, reducing balance', async (t) => {
     assert.equal(del.status, 200, JSON.stringify(del.json));
     assert.equal((await prisma.loan.findUnique({ where: { id: loan.id } })).remainingAmount, 18000);
     await assertNoDrift(org, 'reducing');
+  });
+
+  await t.test('terms in effect on each date: stored previous / new terms, missed period before the top-up, delete after it (Phase 4b)', async () => {
+    // 30,000 @ ₹900 over 10 months, due on the 1st: periods 1–3 paid, period 4 missed, then a
+    // 10,000 top-up after period 4's due date. Period 4 keeps the old terms (₹3,900, ₹900
+    // interest); periods 5–10 get the new ones: (31,000 − 3,000 still owed by period 4) ÷ 6 + ₹1,200.
+    const loan = await createLoan(org, { amount: 30000, interestRate: 900, duration: 10, disbursementDate: monthsAgo(5, 1) });
+    for (const period of [1, 2, 3]) await repay(org, loan.id, period, 3900, daysAfter(monthsAgo(5 - period, 1), 1));
+    assert.equal((await prisma.loan.findUnique({ where: { id: loan.id } })).remainingAmount, 21000);
+
+    const r = await topUp(org, loan.id, { amount: 10000, date: isoDay(monthsAgo(1, 10)), note: 'Top-up after a missed month' });
+    assert.equal(r.status, 201, JSON.stringify(r.json));
+    assert.deepEqual([r.json.plan.unpaidPeriods, r.json.plan.periodsBeforeTopUp, r.json.plan.carriedPrincipal], [6, 1, 3000]);
+    const updated = await prisma.loan.findUnique({ where: { id: loan.id } });
+    assert.deepEqual([updated.amount, updated.remainingAmount, updated.interestRate, updated.installmentAmount], [40000, 31000, 1200, 5866.67]);
+    const [row] = await prisma.loanTopUp.findMany({ where: { loanId: loan.id } });
+    assert.deepEqual([row.previousInterestRate, row.previousInstallmentAmount, row.newInterestRate, row.newInstallmentAmount], [900, 3900, 1200, 5866.67], 'terms before / after stored');
+    // Overdue at the top-up: period 4 at the old installment + period 5 (due this month on the 1st) at the new one.
+    assert.equal(round2(updated.overdueAmount), round2(3900 + 5866.67));
+    assert.equal(updated.missedPayments, 2);
+
+    // Schedule rows (Record Payment list): period 4 old terms, period 5 new terms.
+    const sched = await quiet(() => routes.loans.GET(org.req(`/api/loans/consolidated?action=payment-schedules&id=${loan.id}&includeAll=true`)));
+    const rows = await sched.json();
+    const byPeriod = new Map(rows.map((x) => [x.period, x]));
+    assert.deepEqual([byPeriod.get(4).amount, byPeriod.get(4).interestAmount], [3900, 900], 'period 4: old terms');
+    assert.deepEqual([byPeriod.get(5).amount, byPeriod.get(5).interestAmount], [5866.67, 1200], 'period 5: new terms');
+
+    // A later top-up cannot be dated before this one (each stores the terms just before it).
+    await assertNothingWritten(org, await topUp(org, loan.id, { amount: 1000, date: isoDay(monthsAgo(1, 5)), note: 'Backdated top-up' }), 'before the latest top-up', 400);
+
+    // Period 4 paid late (today): its interest is the old ₹900, so ₹3,000 of principal.
+    await repay(org, loan.id, 4, 3900);
+    assert.equal((await prisma.loan.findUnique({ where: { id: loan.id } })).remainingAmount, 28000);
+    await repay(org, loan.id, 5, 5866.67);
+    assert.equal((await prisma.loan.findUnique({ where: { id: loan.id } })).remainingAmount, 23333.33);
+    const overdue = await quiet(() => routes.loans.POST(org.req(`/api/loans/consolidated?action=update-overdue&id=${loan.id}`, { method: 'POST', body: {} })));
+    assert.equal(overdue.status, 200);
+    assert.equal((await prisma.loan.findUnique({ where: { id: loan.id } })).overdueAmount, 0, 'all due periods paid');
+
+    // Profit (loan detail): 4 payments at ₹900 + 1 at ₹1,200.
+    const detail = await quiet(() => routes.loans.GET(org.req(`/api/loans/consolidated?action=detail&id=${loan.id}`)));
+    const detailJson = await detail.json();
+    assert.equal(detailJson.totalProfit, 4 * 900 + 1200);
+    assert.equal(detailJson.topUps[0].previousInterestRate, 900, 'detail returns the stored terms');
+
+    // Deleting payments after the top-up gives back the principal at each one's own terms.
+    const del = async (period, reason) => {
+      const p = await prisma.repayment.findFirst({ where: { loanId: loan.id, period } });
+      const res = await org.call(() => routes.loans.DELETE(org.req(`/api/loans/consolidated?action=delete-repayment&id=${loan.id}`, { method: 'DELETE', body: { repaymentId: p.id }, reason })));
+      assert.equal(res.status, 200, JSON.stringify(res.json));
+      return prisma.loan.findUnique({ where: { id: loan.id } });
+    };
+    assert.equal((await del(5, 'Entered twice')).remainingAmount, 28000, 'period 5: 5,866.67 − 1,200 back');
+    const afterP4 = await del(4, 'Wrong borrower');
+    assert.equal(afterP4.remainingAmount, 31000, 'period 4 (old terms): 3,900 − 900 back, not 3,900 − 1,200');
+    assert.equal(round2(afterP4.overdueAmount), round2(3900 + 5866.67), 'overdue after the deletes: old + new installment');
+    await assertLoanTally(loan.id, 'terms by date');
+    await assertNoDrift(org, 'terms by date');
   });
 
   await t.test('completed and fully paid loans are refused', async () => {
@@ -462,7 +527,11 @@ test('loan money edits: correct amount, document charge, disbursement date', asy
 
   await t.test('a legacy original entry refuses money edits (409, nothing written)', async () => {
     const loan = await createLoan(org, { amount: 7000 });
-    await prisma.transaction.update({ where: { id: loan.transactionId }, data: { type: 'loan_given' } });
+    // The ledger guard (migration extras) refuses changes to a posted entry outside maintenance mode.
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT set_config('ledger.maintenance', 'on', true)`;
+      await tx.transaction.update({ where: { id: loan.transactionId }, data: { type: 'loan_given' } });
+    });
     const r = await updateLoan(org, loan.id, { amount: 8000 }, 'Correct the amount');
     await assertNothingWritten(org, r, 'legacy', 409);
     assert.match(r.json.error, /old entry type/);

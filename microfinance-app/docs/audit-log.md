@@ -69,7 +69,9 @@ await setAuditContext(tx, ctx);
 
 `tests/test-audit-coverage.js` (static, no database) fails when a write on an audited model is not
 inside `withAudit` / a `$transaction` that calls `setAuditContext`, unless `ALLOWLIST` names it
-(noise-only writes are column-checked). New write path: wrap it, do not allowlist it.
+(noise-only writes are column-checked). New write path: wrap it, do not allowlist it. The same file
+holds the ledger gate (no ledger deletes or money-column updates in app code; see
+[ledger-rules.md](ledger-rules.md)).
 
 Full suite, on the throwaway Postgres only (port 55439; it drops and recreates the named DB):
 
@@ -94,6 +96,12 @@ trigger / context / list / delete-reason suites and the related money suites, th
   `SELECT set_config('audit.source', 'system', true), set_config('audit.action', 'fix.doc-charge', true), set_config('audit.reason', '...', true), set_config('audit.owner_id', '<org user id>', true);`
 - **Never disable or drop the append-only guard** (`audit_log_append_only`,
   `audit_log_no_truncate`). `UPDATE`, `DELETE` and `TRUNCATE` on `"AuditLog"` raise by design.
+- **The ledger (`"Transaction"`) is append-only for money too**: `DELETE`, `TRUNCATE` and changes to
+  amount, type, date, partners, owner, entry order or reversal links raise
+  (`ledger_transaction_guard`). Corrections are new entries (reversal, adjustment, top-up). A repair
+  script that must change a posted entry sets `SELECT set_config('ledger.maintenance', 'on', true)`
+  inside its transaction, next to the audit context above. Rules, allowed columns and the switch:
+  [ledger-rules.md](ledger-rules.md).
 - **Restores**: a full `pg_restore` into an empty database is fine (the dump carries the log and the
   triggers). A **data-only restore into a database that already has the triggers** must use
   `pg_restore --data-only --disable-triggers` (needs superuser), or restore `"AuditLog"` last:

@@ -1,11 +1,13 @@
 -- Ledger corrections foundation (plan: ~/.claude/plans/ledger-corrections-plan.md, Phase 1).
 -- 1. DDL: exactly what Prisma generates for the schema change (no drift): Transaction.entryKind,
 --    Transaction.reversesId (self-relation, one reversal per entry), the many-to-one links
---    Transaction.loanId / contributionId / auctionId, and the LoanTopUp table.
+--    Transaction.loanId / contributionId / auctionId, and the LoanTopUp table (with the loan's terms
+--    just before / after each top-up: previous/newInterestRate, previous/newInstallmentAmount).
 -- 2. Extras (below the "ledger-extras" marker; invisible to Prisma, so no drift): audit triggers on
 --    "LoanTopUp", and a backfill of the new links on existing entries (loan disbursements, loan
 --    repayments, contributions, auction payouts, unambiguous document charges), attributed in the
---    audit log as source 'system', action 'ledger.backfill-links'.
+--    audit log as source 'system', action 'ledger.backfill-links', and (c) the ledger append-only
+--    guard trigger on "Transaction" (no DELETE, no money-column UPDATE unless ledger.maintenance='on').
 -- Test databases built with `prisma db push` get the extras from
 -- ~/.cache/chit-fund-ui-standard/apply-ledger.sh, which runs everything after the marker line.
 
@@ -25,6 +27,10 @@ CREATE TABLE "LoanTopUp" (
     "partnerId" INTEGER,
     "transactionId" INTEGER,
     "note" TEXT,
+    "previousInterestRate" DOUBLE PRECISION,
+    "previousInstallmentAmount" DOUBLE PRECISION,
+    "newInterestRate" DOUBLE PRECISION,
+    "newInstallmentAmount" DOUBLE PRECISION,
     "createdById" INTEGER NOT NULL,
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
@@ -156,3 +162,74 @@ UPDATE "Transaction" t SET "loanId" = cand.loan_id
 SELECT set_config('audit.source', '', false),
        set_config('audit.action', '', false),
        set_config('audit.reason', '', false);
+
+-- ---------------------------------------------------------------------------------------------
+-- (c) Append-only guard on "Transaction" (plan section 3.5; docs/ledger-rules.md). A posted ledger
+--     entry is never deleted and its money columns never change: a correction is a new entry
+--     (lib/ledger: reversal, adjustment, top-up). Any code path that slips through fails loudly.
+--     - DELETE: refused.
+--     - UPDATE: refused when it changes amount, type, date, "createdById", "createdAt",
+--       "reversesId", "entryKind", the partner name snapshots from_partner / to_partner, or
+--       from_partner_id / to_partner_id to anything but NULL (the FK sets them to NULL when a partner
+--       is deleted). Free: the running balances, note, category, entered_by, action_performer, the
+--       record links ("loanId", "contributionId", "auctionId", "balanceContributionId": backfills
+--       and FK SET NULL) and "updatedAt".
+--     - TRUNCATE (also via TRUNCATE ... CASCADE of another table): refused.
+--     Repair scripts only: inside their own transaction,
+--       SELECT set_config('ledger.maintenance', 'on', true);   -- transaction-local
+--     lifts the guard until COMMIT / ROLLBACK (set the audit.* context too, docs/audit-log.md).
+--     Created last in this file, after the backfill above (which only writes link columns anyway).
+-- ---------------------------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION ledger_transaction_guard() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  changed text[] := '{}';
+BEGIN
+  IF coalesce(current_setting('ledger.maintenance', true), '') = 'on' THEN
+    IF TG_LEVEL = 'STATEMENT' THEN RETURN NULL; END IF;
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'TRUNCATE' THEN
+    RAISE EXCEPTION 'Ledger is append-only: TRUNCATE of "Transaction" is not allowed'
+      USING HINT = 'Ledger entries are never deleted. Repair scripts only: SELECT set_config(''ledger.maintenance'', ''on'', true) in the same transaction.';
+  END IF;
+
+  IF TG_OP = 'DELETE' THEN
+    RAISE EXCEPTION 'Ledger is append-only: ledger entry #% cannot be deleted', OLD.id
+      USING HINT = 'Ledger entries are never deleted: post a reversal (lib/ledger reverseEntry). Repair scripts only: SELECT set_config(''ledger.maintenance'', ''on'', true) in the same transaction.';
+  END IF;
+
+  -- UPDATE
+  IF NEW.amount IS DISTINCT FROM OLD.amount THEN changed := changed || 'amount'::text; END IF;
+  IF NEW.type IS DISTINCT FROM OLD.type THEN changed := changed || 'type'::text; END IF;
+  IF NEW.date IS DISTINCT FROM OLD.date THEN changed := changed || 'date'::text; END IF;
+  IF NEW."createdById" IS DISTINCT FROM OLD."createdById" THEN changed := changed || 'createdById'::text; END IF;
+  IF NEW."createdAt" IS DISTINCT FROM OLD."createdAt" THEN changed := changed || 'createdAt'::text; END IF;
+  IF NEW."reversesId" IS DISTINCT FROM OLD."reversesId" THEN changed := changed || 'reversesId'::text; END IF;
+  IF NEW."entryKind" IS DISTINCT FROM OLD."entryKind" THEN changed := changed || 'entryKind'::text; END IF;
+  IF NEW.from_partner IS DISTINCT FROM OLD.from_partner THEN changed := changed || 'from_partner'::text; END IF;
+  IF NEW.to_partner IS DISTINCT FROM OLD.to_partner THEN changed := changed || 'to_partner'::text; END IF;
+  IF NEW.from_partner_id IS DISTINCT FROM OLD.from_partner_id AND NEW.from_partner_id IS NOT NULL THEN
+    changed := changed || 'from_partner_id'::text;
+  END IF;
+  IF NEW.to_partner_id IS DISTINCT FROM OLD.to_partner_id AND NEW.to_partner_id IS NOT NULL THEN
+    changed := changed || 'to_partner_id'::text;
+  END IF;
+  IF cardinality(changed) > 0 THEN
+    RAISE EXCEPTION 'Ledger is append-only: ledger entry #% cannot change %', OLD.id, array_to_string(changed, ', ')
+      USING HINT = 'Money columns of a posted entry never change: post a reversal or an adjustment (lib/ledger). Repair scripts only: SELECT set_config(''ledger.maintenance'', ''on'', true) in the same transaction.';
+  END IF;
+  RETURN NEW;
+END
+$$;
+
+DROP TRIGGER IF EXISTS ledger_transaction_append_only ON "Transaction";
+CREATE TRIGGER ledger_transaction_append_only BEFORE UPDATE OR DELETE ON "Transaction"
+  FOR EACH ROW EXECUTE FUNCTION ledger_transaction_guard();
+DROP TRIGGER IF EXISTS ledger_transaction_no_truncate ON "Transaction";
+CREATE TRIGGER ledger_transaction_no_truncate BEFORE TRUNCATE ON "Transaction"
+  FOR EACH STATEMENT EXECUTE FUNCTION ledger_transaction_guard();

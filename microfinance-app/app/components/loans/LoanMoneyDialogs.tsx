@@ -143,12 +143,15 @@ export function LoanTopUpDialog({ loan, open, onOpenChange, onDone, returnFocusR
   let planError: string | null = null;
   if (Number.isFinite(topUpAmount) && topUpAmount > 0) {
     try {
-      plan = planTopUp({ loan, repayments, topUpAmount, interestRate: Number.isFinite(typedInterest) ? typedInterest : undefined });
+      plan = planTopUp({ loan, repayments, topUpAmount, interestRate: Number.isFinite(typedInterest) ? typedInterest : undefined, date: date || undefined });
     } catch (error) {
       planError = errorMessage(error) ?? null;
     }
   }
-  const unpaid = unpaidPeriods(loan, repayments);
+  // The periods the new installment covers: the unpaid ones due after the top-up date (an unpaid
+  // period due on or before it keeps the current installment, lib/loanTerms).
+  const unpaid = plan ? plan.unpaidPeriods : unpaidPeriods(loan, repayments);
+  const keptPeriods = plan?.periodsBeforeTopUp ?? 0;
   const interestValue = interest ?? String(plan ? plan.suggestedInterestRate : loan.interestRate || 0);
   const installmentValue = installment ?? (plan ? String(plan.suggestedInstallment) : '');
   const newInstallment = installment !== null ? toNumber(installment) : plan?.suggestedInstallment ?? null;
@@ -191,7 +194,7 @@ export function LoanTopUpDialog({ loan, open, onOpenChange, onDone, returnFocusR
       title="Add top-up"
       description="More money given on this loan later. Payments already made stay as they are; the installment is worked out again for the periods still unpaid."
       returnFocusRef={returnFocusRef}
-      footer={<Footer formId={formId} pending={pending} label="Add top-up" disabled={unpaid <= 0} onCancel={() => onOpenChange(false)} />}
+      footer={<Footer formId={formId} pending={pending} label="Add top-up" disabled={unpaidPeriods(loan, repayments) <= 0} onCancel={() => onOpenChange(false)} />}
     >
       <form id={formId} onSubmit={submit} className="max-h-[65vh] space-y-4 overflow-y-auto px-0.5 pb-1" noValidate>
         <p className="text-sm">
@@ -218,7 +221,7 @@ export function LoanTopUpDialog({ loan, open, onOpenChange, onDone, returnFocusR
           <FormField
             label={`New installment (₹)`}
             id={`${formId}-installment`}
-            description={`For the ${unpaid} unpaid ${periodWord(loan, unpaid)}${kind === 'reducing' ? ', first month (interest from the % on the remaining balance)' : ''}. Worked out for you; you can change it.`}
+            description={`For the ${unpaid} unpaid ${periodWord(loan, unpaid)} due after the top-up date${kind === 'reducing' ? ', first month (interest from the % on the remaining balance)' : ''}.${keptPeriods > 0 ? ` ${keptPeriods} unpaid ${periodWord(loan, keptPeriods)} due on or before it ${keptPeriods === 1 ? 'keeps' : 'keep'} the current installment.` : ''} Worked out for you; you can change it.`}
           >
             <Input type="number" inputMode="decimal" min="1" step="0.01" value={installmentValue} onChange={(e) => setInstallment(e.target.value)} disabled={pending} />
           </FormField>
@@ -241,7 +244,7 @@ export function LoanTopUpDialog({ loan, open, onOpenChange, onDone, returnFocusR
             ]}
           />
         </div>
-        {unpaid <= 0 ? <Failure message="Every period of this loan is already paid, so there is nothing left to spread a top-up over. Record the extra money as a new loan." /> : null}
+        {unpaidPeriods(loan, repayments) <= 0 ? <Failure message="Every period of this loan is already paid, so there is nothing left to spread a top-up over. Record the extra money as a new loan." /> : null}
         <Failure message={failure ?? planError} />
       </form>
     </ResponsiveDialog>

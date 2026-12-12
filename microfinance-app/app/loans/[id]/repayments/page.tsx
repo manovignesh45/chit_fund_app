@@ -13,6 +13,7 @@ import { CalendarClock, Plus, ShieldAlert, Trash2 } from 'lucide-react';
 import { useListParams } from '@/lib/list/useListParams';
 import { useListQuery } from '@/lib/list/useListQuery';
 import { invalidateLoan, LOANS, loanWrites, useLoan, type RepaymentRecord } from '@/lib/query/loans';
+import { termsForRepayment } from '@/lib/loanTerms';
 import { ApiError } from '@/lib/query/fetcher';
 import { Button } from '@/components/ui/button';
 import { useBreadcrumbLabel } from '@/components/kit/app-shell/breadcrumb-labels';
@@ -84,10 +85,12 @@ function Repayments() {
     );
   }
 
-  const interestRate = loan?.interestRate || 0;
+  // The monthly interest of a row: the one in effect on its date (a top-up changes it from its
+  // own date, lib/loanTerms); the loan's current interest when it has no top-ups.
+  const interestOf = (r: RepaymentRecord) => (loan ? termsForRepayment(loan, loan.topUps, r).interestRate : 0);
   const pageTotal = rows.reduce((sum, r) => sum + r.amount, 0);
   // Unchanged from before: interest rate × rows on this page (labelled as such).
-  const pageProfit = rows.reduce((sum) => sum + interestRate, 0);
+  const pageProfit = rows.reduce((sum, r) => sum + interestOf(r), 0);
 
   const deleteRepayment = async (repayment: RepaymentRecord, reason: string) => {
     await loanWrites.deleteRepayment(id, repayment.id, reason);
@@ -119,7 +122,7 @@ function Repayments() {
   const amountCell = (r: RepaymentRecord) =>
     r.paymentType === 'INTEREST_ONLY' ? (
       <div>
-        <Money value={loan?.interestRate || r.amount} tone="plain" />
+        <Money value={interestOf(r) || r.amount} tone="plain" />
         <div className="text-xs text-muted-foreground">
           (Actual: <Money value={r.amount} tone="plain" />)
         </div>

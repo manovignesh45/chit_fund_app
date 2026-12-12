@@ -312,11 +312,24 @@ export interface LoanTopUpInput {
   partner: { id: number; name: string };
   /** The reason / note typed in the dialog (required). */
   note: string;
+  /**
+   * The loan's terms just before the top-up (its current interestRate / installmentAmount) and
+   * the terms it sets. Stored on the LoanTopUp row so past periods keep being priced with the
+   * terms in effect on their dates (lib/loanTerms termsAt).
+   */
+  previousTerms: LoanTopUpTerms;
+  newTerms: LoanTopUpTerms;
+}
+
+export interface LoanTopUpTerms {
+  interestRate: number | null;
+  installmentAmount: number | null;
 }
 
 /**
  * Record more money given on a loan, on its own date, from the paying partner: a TOPUP
- * LOAN_DISBURSEMENT entry linked to the loan, and its LoanTopUp row. The caller updates the loan.
+ * LOAN_DISBURSEMENT entry linked to the loan, and its LoanTopUp row with the terms before and
+ * after it. The caller updates the loan.
  */
 export async function postLoanTopUp(tx: Tx, ownerId: number, input: LoanTopUpInput) {
   const entry = await postAdjustment(tx, ownerId, {
@@ -339,6 +352,10 @@ export async function postLoanTopUp(tx: Tx, ownerId: number, input: LoanTopUpInp
       partnerId: input.partner.id,
       transactionId: entry.id,
       note: input.note,
+      previousInterestRate: input.previousTerms.interestRate,
+      previousInstallmentAmount: input.previousTerms.installmentAmount,
+      newInterestRate: input.newTerms.interestRate,
+      newInstallmentAmount: input.newTerms.installmentAmount,
       createdById: ownerId,
     },
   });
