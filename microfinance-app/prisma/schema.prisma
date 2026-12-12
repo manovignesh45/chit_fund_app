@@ -483,6 +483,38 @@ model MessageReadState {
   @@index([dataOwnerId])
 }
 
+// Append-only change log, written ONLY by the audit_row_change() Postgres trigger
+// (migration 20261212_add_audit_log). No foreign keys on purpose: entries must outlive
+// the records and users they describe. UPDATE/DELETE/TRUNCATE are blocked by a trigger.
+model AuditLog {
+  id             BigInt   @id @default(autoincrement())
+  occurredAt     DateTime @default(now()) @db.Timestamptz(3)
+  txId           BigInt // txid_current(): groups the rows of one user action
+  requestId      String? // from the app; also groups multi-tx requests
+  source         String // 'app' | 'system' | 'db'
+  action         String? // semantic: 'loan.delete', 'contribution.update', ...
+  reason         String? // user-entered reason (deletes)
+  actorUserId    Int? // NO FK: survives user deletion
+  actorName      String? // snapshot at the time
+  actorPartnerId Int?
+  dataOwnerId    Int? // org scoping for the UI
+  ip             String?
+  userAgent      String?
+  dbUser         String? // current_user / application_name when source='db'
+  tableName      String
+  recordId       Int?
+  operation      String // INSERT | UPDATE | DELETE | SNAPSHOT
+  oldData        Json? // full row before (UPDATE, DELETE)
+  newData        Json? // full row after  (INSERT, UPDATE, SNAPSHOT)
+  changedFields  String[] // UPDATE only, noise columns excluded
+
+  @@index([dataOwnerId, occurredAt(sort: Desc)])
+  @@index([tableName, recordId, occurredAt])
+  @@index([actorUserId, occurredAt])
+  @@index([txId])
+  @@index([action])
+}
+
 enum RepaymentType {
   REGULAR
   INTEREST_ONLY
