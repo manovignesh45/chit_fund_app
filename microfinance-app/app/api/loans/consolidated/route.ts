@@ -20,6 +20,7 @@ import { parseListParams, type SortTarget } from "../../../../lib/list/server";
 import { buildMeta, MAX_PAGE_SIZE } from "../../../../lib/list/types";
 import { formatMoney } from "../../../../lib/format";
 import { auditContext } from "../../../../lib/audit/context";
+import { requireDeleteReason } from "../../../../lib/audit/reason";
 import { recordEvent, setAuditContext, withAudit } from "../../../../lib/audit/withAudit";
 
 /** ₹30,000 for whole rupees, ₹30,000.50 when there are paise. */
@@ -1629,6 +1630,8 @@ async function deleteLoan(request: NextRequest, id: number, currentUserId: numbe
     // Use Prisma's $transaction to ensure all related data is deleted atomically.
     // Increased timeout to 15 seconds for complex deletion operations
     const ctx = await auditContext(request, "loan.delete");
+    const missingReason = requireDeleteReason(ctx);
+    if (missingReason) return missingReason;
     const transactionData = await prisma.$transaction(async (tx) => {
       await setAuditContext(tx, ctx);
       // 1. Fetch the loan and its related repayment and transaction IDs
@@ -1815,6 +1818,8 @@ async function deleteRepayment(request: NextRequest, id: number, currentUserId: 
         // Set inside the transaction callback; read after it commits.
         const deleted: { ledgerEntry: { date: Date; id: number } | null } = { ledgerEntry: null };
         const ctx = await auditContext(request, "repayment.delete");
+        const missingReason = requireDeleteReason(ctx);
+        if (missingReason) return missingReason;
         const response = await prisma.$transaction(async (tx) => {
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('partner-balance'), ${currentUserId}::integer)`;
           await setAuditContext(tx, ctx);

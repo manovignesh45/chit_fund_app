@@ -129,10 +129,10 @@ function MembersList() {
     setForm({ open: true, member });
   };
 
-  const deleteMember = async (member: MemberRecord) => {
+  const deleteMember = async (member: MemberRecord, reason: string) => {
     prefetch.cancel();
     try {
-      await memberWrites.remove(member.id);
+      await memberWrites.remove(member.id, reason);
       prefetch.forget(member.id);
     } catch (error) {
       toast.error(`Couldn't delete ${member.name}`, { description: errorMessage(error) ?? 'Failed to delete member. Please try again.' });
@@ -159,14 +159,14 @@ function MembersList() {
     }
   };
 
-  // One request at a time, in selection order, as before.
-  const bulkDelete = async () => {
+  // One request at a time, in selection order, as before. The one reason asked for goes with each.
+  const bulkDelete = async (reason = '') => {
     const ids = bulkIds ?? [];
     const failures: string[] = [];
     let deleted = 0;
     for (const id of ids) {
       try {
-        await memberWrites.remove(id);
+        await memberWrites.remove(id, reason);
         prefetch.forget(id);
         deleted += 1;
       } catch (error) {
@@ -207,7 +207,8 @@ function MembersList() {
             title: `Delete ${member.name}?`,
             description:
               'This action cannot be undone. Members associated with chit funds or loans cannot be deleted: remove them from all chit funds and loans first.',
-            onConfirm: () => deleteMember(member),
+            requireReason: true,
+            onConfirm: (reason = '') => deleteMember(member, reason),
           },
         },
       ]}
@@ -412,6 +413,7 @@ function MembersList() {
         title={`Delete ${bulkIds?.length ?? 0} ${bulkIds?.length === 1 ? 'member' : 'members'}?`}
         description="This action cannot be undone. Only members not associated with any chit funds or loans are deleted; the others are reported as failures."
         confirmLabel="Delete selected"
+        requireReason
         onConfirm={bulkDelete}
       />
 

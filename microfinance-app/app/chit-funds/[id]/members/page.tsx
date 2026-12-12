@@ -239,8 +239,8 @@ function FundMembers() {
     if (globalMemberIds.length > 1) for (const g of globalMemberIds) void invalidate(['members', undefined, g]);
   };
 
-  const removeMember = async (member: ChitFundMemberListRow) => {
-    await chitFundWrites.removeMember(fund.id, member.id);
+  const removeMember = async (member: ChitFundMemberListRow, reason: string) => {
+    await chitFundWrites.removeMember(fund.id, member.id, reason);
     toast.success('Member removed', { description: `${member.globalMember.name} · ${fund.name}` });
     setSelected((prev) => {
       const next = new Set(prev);
@@ -250,17 +250,20 @@ function FundMembers() {
     membershipChanged([member.globalMemberId]);
   };
 
-  // One request at a time, in selection order, as before.
-  const removeSelected = async () => {
+  // One request at a time, in selection order, as before. The one reason asked for goes with each.
+  const removeSelected = async (reason = '') => {
     const ids = bulkRemove ?? [];
     const removed: number[] = [];
+    const failures = new Set<string>();
     let failed = 0;
     for (const memberId of ids) {
       try {
-        await chitFundWrites.removeMember(fund.id, memberId);
+        await chitFundWrites.removeMember(fund.id, memberId, reason);
         removed.push(memberId);
-      } catch {
+      } catch (error) {
         failed += 1;
+        const message = errorMessage(error);
+        if (message) failures.add(message);
       }
     }
     if (removed.length > 0) {
@@ -268,7 +271,7 @@ function FundMembers() {
       setSelected(new Set());
       membershipChanged(removed.map((m) => rowsById.get(m)?.globalMemberId).filter((g): g is number => !!g));
     }
-    if (failed > 0) toast.error(`Failed to remove ${failed} member${failed > 1 ? 's' : ''} from the chit fund.`, { description: 'Members with contributions or auctions cannot be removed.' });
+    if (failed > 0) toast.error(`Failed to remove ${failed} member${failed > 1 ? 's' : ''} from the chit fund.`, { description: failures.size > 0 ? Array.from(failures).join(' ') : 'Members with contributions or auctions cannot be removed.' });
   };
 
   const exportMembers = (ids: number[]) => {
@@ -304,7 +307,9 @@ function FundMembers() {
             title: `Remove ${member.globalMember.name} from this chit fund?`,
             description: `Are you sure you want to remove this member from the chit fund? This action cannot be undone. ${REMOVE_WARNING}`,
             confirmLabel: 'Remove',
-            onConfirm: () => removeMember(member),
+            requireReason: true,
+            reasonLabel: 'Reason for removing',
+            onConfirm: (reason = '') => removeMember(member, reason),
           },
         },
       ]}
@@ -539,6 +544,8 @@ function FundMembers() {
         title={`Remove ${bulkRemove?.length ?? 0} ${bulkRemove?.length === 1 ? 'member' : 'members'} from the chit fund?`}
         description={`Are you sure you want to remove ${bulkRemove?.length ?? 0} selected member${(bulkRemove?.length ?? 0) > 1 ? 's' : ''} from the chit fund? This action cannot be undone. All contributions made by these members will be removed. Any auctions won by these members will be affected. This may affect the chit fund's financial records.`}
         confirmLabel="Remove selected"
+        requireReason
+        reasonLabel="Reason for removing"
         onConfirm={removeSelected}
       />
 

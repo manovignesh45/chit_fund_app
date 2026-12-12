@@ -13,8 +13,8 @@
 #   2. the three wiring suites           call every write action of the app (source must be 'app')
 #   3. test-audit-no-db-source.js        no source='db' rows except the wiring suites' fixture setup;
 #                                         runs BEFORE the suites that write without context on purpose
-#   4. trigger/context/recovery/balance  integration suites (these write raw fixtures and
-#                                         unattributed rows deliberately)
+#   4. delete-reason/trigger/context/    integration suites (these write raw fixtures and
+#      recovery/balance                  unattributed rows deliberately)
 #   5. plain (in-memory) suites
 # Prints a pass/fail table and exits non-zero if any suite failed.
 set -uo pipefail
@@ -58,6 +58,7 @@ SUITES=(
   "test-audit-wiring-chits.js --integration"
   "test-audit-wiring-admin.js --integration"
   "test-audit-no-db-source.js --integration"
+  "test-audit-delete-reason.js --integration"
   "test-audit-triggers.js --integration"
   "test-audit-context.js --integration"
   "test-loan-recovery.js --integration"

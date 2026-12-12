@@ -9,6 +9,7 @@ import { parseListParams, type SortTarget } from '../../../../lib/list/server';
 import { buildMeta, MAX_PAGE_SIZE } from '../../../../lib/list/types';
 import { buildMemberSummary } from '../../../../lib/memberInsights';
 import { auditContext } from '../../../../lib/audit/context';
+import { requireDeleteReason } from '../../../../lib/audit/reason';
 import { withAudit } from '../../../../lib/audit/withAudit';
 import { getMemberTimeline, parseTimelineQuery } from '../../../../lib/memberTimeline';
 
@@ -820,6 +821,8 @@ async function deleteMember(request: NextRequest, id: number, currentUserId: num
 
     // Delete the global member
     const ctx = await auditContext(request, 'member.delete');
+    const missingReason = requireDeleteReason(ctx);
+    if (missingReason) return missingReason;
     await withAudit(ctx, (tx) => tx.globalMember.delete({
       where: { id },
     }));

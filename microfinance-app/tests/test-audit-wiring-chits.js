@@ -185,8 +185,9 @@ async function chitFundFlow(org, who) {
   assert.equal(bd.rows[0].oldData.month, 2);
 
   // delete-auction: the balance replay that follows only touches noise columns, so nothing else is logged
-  const da = await call(who, C.DELETE, url('delete-auction', fundId), { method: 'DELETE', body: { auctionId } });
+  const da = await call(who, C.DELETE, url('delete-auction', fundId, '&reason=Wrong%20winner'), { method: 'DELETE', body: { auctionId } });
   assert.equal(da.status, 200);
+  assert.ok(da.rows.every(r => r.reason === 'Wrong winner'), 'auction.delete reason recorded');
   // Deleting the ledger entry first sets the auction's transactionId to NULL (FK), then the auction goes.
   assertAttributed(da, who, 'auction.delete', ['Transaction DELETE', 'Auction UPDATE', 'Auction DELETE']);
   assert.equal(await prisma.auction.count({ where: { id: auctionId } }), 0);
@@ -194,17 +195,18 @@ async function chitFundFlow(org, who) {
   // delete-contribution (with its balance payment entry)
   const extra = await call(who, C.POST, url('add-contribution', fundId), { method: 'POST', body: { memberId: member2.id, month: 2, amount: 3000, paidDate: '2026-02-11' } });
   await call(who, C.POST, url('pay-contribution-balance', fundId), { method: 'POST', body: { contributionId: extra.json.id, amount: 1000, paidDate: '2026-02-15' } });
-  const dc = await call(who, C.DELETE, url('delete-contribution', fundId), { method: 'DELETE', body: { contributionId: extra.json.id } });
+  const dc = await call(who, C.DELETE, url('delete-contribution', fundId, '&reason=Entered%20twice'), { method: 'DELETE', body: { contributionId: extra.json.id } });
   assert.equal(dc.status, 200);
+  assert.ok(dc.rows.every(r => r.reason === 'Entered twice'), 'contribution.delete reason recorded');
   assertAttributed(dc, who, 'contribution.delete', ['Transaction DELETE', 'Transaction DELETE', 'Contribution UPDATE', 'Contribution DELETE']);
 
   // delete-member and remove-member
   const m4 = await addNew('Member Four');
-  const dm = await call(who, C.DELETE, url('delete-member', fundId, `&memberId=${m4.json.id}`), { method: 'DELETE' });
+  const dm = await call(who, C.DELETE, url('delete-member', fundId, `&memberId=${m4.json.id}&reason=Added%20by%20mistake`), { method: 'DELETE' });
   assert.equal(dm.status, 200);
   assertAttributed(dm, who, 'chitfund.member.delete', ['Member DELETE']);
   const m5 = await addNew('Member Five');
-  const rm = await call(who, C.DELETE, url('remove-member', fundId, `&memberId=${m5.json.id}`), { method: 'DELETE' });
+  const rm = await call(who, C.DELETE, url('remove-member', fundId, `&memberId=${m5.json.id}&reason=Left%20the%20group`), { method: 'DELETE' });
   assert.equal(rm.status, 200);
   assertAttributed(rm, who, 'chitfund.member.remove', ['Member DELETE']);
 

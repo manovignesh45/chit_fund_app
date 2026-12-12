@@ -184,8 +184,8 @@ function LoanDetail() {
     }
   };
 
-  const deleteLoan = async () => {
-    await loanWrites.remove(loan.id);
+  const deleteLoan = async (reason = '') => {
+    await loanWrites.remove(loan.id, reason);
     toast.success('Loan deleted', { description: loan.borrower?.name });
     void invalidateLoans(loan.borrowerId);
     router.push('/loans');
@@ -207,6 +207,7 @@ function LoanDetail() {
               title: 'Delete this loan?',
               description: `${loan.borrower?.name ?? 'This loan'} · disbursed ${formatDate(loan.disbursementDate)}. This action cannot be undone. Loans with repayments must have them deleted first.`,
               confirmLabel: 'Delete loan',
+              requireReason: true,
               onConfirm: deleteLoan,
             },
           },

@@ -150,11 +150,14 @@ export function useContributionWrites(fundId: number) {
     [fundId, run]
   );
 
-  /** Delete a contribution; resolves after the fund's figures have been refetched. */
+  /**
+   * Delete a contribution (`reason`: required, 5+ characters, kept in the audit log); resolves
+   * after the fund's figures have been refetched.
+   */
   const remove = React.useCallback(
-    (contributionId: number, globalMemberId?: number | null) =>
+    (contributionId: number, reason: string, globalMemberId?: number | null) =>
       run(async () => {
-        await chitFundWrites.deleteContribution(fundId, contributionId);
+        await chitFundWrites.deleteContribution(fundId, contributionId, reason);
         await refetchFund(fundId, [globalMemberId]);
       }),
     [fundId, run]

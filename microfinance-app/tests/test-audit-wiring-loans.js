@@ -200,10 +200,10 @@ test('audit wiring: loans, recovery, transactions, classify, recalculate-balance
       // A stored schedule row, written with system context so it is not mistaken for an unwired write.
       await withAudit(systemContext('test.setup', owner.id), (tx) => tx.paymentSchedule.create({ data: { loanId: loan1.id, period: 1, dueDate: new Date(), amount: 2500 } }));
       const before = await prisma.loan.findUnique({ where: { id: loan1.id } });
-      const { res, rows } = await call(() => routes.loans.DELETE(req(ADMIN, `/api/loans/consolidated?action=delete&id=${loan1.id}`, { method: 'DELETE' })));
+      const { res, rows } = await call(() => routes.loans.DELETE(req(ADMIN, `/api/loans/consolidated?action=delete&id=${loan1.id}&reason=${encodeURIComponent('Entered by mistake')}`, { method: 'DELETE' })));
       assert.equal(res.status, 200);
       // Deleting the disbursement entry first nulls Loan.transactionId (FK ON DELETE SET NULL): logged too.
-      const app = expectApp(rows, { action: 'loan.delete', who: ADMIN, reason: null,
+      const app = expectApp(rows, { action: 'loan.delete', who: ADMIN, reason: 'Entered by mistake',
         tables: ['Transaction:DELETE', 'Transaction:DELETE', 'Loan:UPDATE', 'PaymentSchedule:DELETE', 'Loan:DELETE'] });
       assert.equal(new Set(app.map(r => String(r.txId))).size, 1, 'one txId for the loan and its cascaded rows');
       const loanRow = app.find(r => r.tableName === 'Loan' && r.operation === 'DELETE');

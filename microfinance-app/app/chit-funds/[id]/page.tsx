@@ -162,8 +162,8 @@ function ChitFundDetailView() {
     }
   };
 
-  const deleteFund = async () => {
-    await chitFundWrites.remove(fund.id);
+  const deleteFund = async (reason = '') => {
+    await chitFundWrites.remove(fund.id, reason);
     toast.success('Chit fund deleted', { description: fund.name });
     const { forget } = invalidateDeletedChitFund(fund.id);
     router.push('/chit-funds');
@@ -182,6 +182,7 @@ function ChitFundDetailView() {
         title: `Delete ${fund.name}?`,
         description: 'Are you sure you want to delete this chit fund? This action cannot be undone. Its members, contributions and auctions are deleted with it.',
         confirmLabel: 'Delete chit fund',
+        requireReason: true,
         onConfirm: deleteFund,
       },
     },

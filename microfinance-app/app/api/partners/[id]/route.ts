@@ -3,6 +3,7 @@ import prisma from '../../../../lib/prisma';
 import { getCurrentUserId, isPrimaryAdmin } from '../../../../lib/auth';
 import { ensurePartnerLoginUserInTx } from '../../../../lib/partnerLogins';
 import { auditContext } from '../../../../lib/audit/context';
+import { requireDeleteReason } from '../../../../lib/audit/reason';
 import { withAudit } from '../../../../lib/audit/withAudit';
 
 export async function GET(
@@ -145,6 +146,8 @@ export async function DELETE(
 
     // Delete the partner (its login, if any, is unlinked by the FK: partnerId set null)
     const ctx = await auditContext(req, 'partner.delete');
+    const missingReason = requireDeleteReason(ctx);
+    if (missingReason) return missingReason;
     await withAudit(ctx, (tx) => tx.partner.delete({
       where: { id: partnerId },
     }));

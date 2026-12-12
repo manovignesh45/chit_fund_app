@@ -126,6 +126,7 @@ const fakeDb = {
     // Audit wiring is covered by tests/test-audit-wiring-admin.js; this test only reads.
     "../../../../lib/audit/context": { auditContext: async () => ({}) },
     "../../../../lib/audit/withAudit": { withAudit: async () => { throw new Error("no writes in this test"); } },
+    "../../../../lib/audit/reason": { requireDeleteReason: () => null },
   }, { URL });
   const get = (qs) => route.GET({ url: `http://x/api/members/consolidated?${qs}` });
 

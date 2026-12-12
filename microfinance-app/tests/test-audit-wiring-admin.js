@@ -283,9 +283,10 @@ test('audit wiring: members, partners, templates, users, auth events, exports', 
       assert.equal(wrongCurrent.status, 401);
 
       const del = await audited(
-        () => userRoute.POST(req('/api/user?action=delete-user', { method: 'POST', token: ownerToken, body: { userId: created.id } })),
+        () => userRoute.POST(req(`/api/user?action=delete-user&reason=${encodeURIComponent('Login no longer needed')}`, { method: 'POST', token: ownerToken, body: { userId: created.id } })),
         { action: 'user.delete', status: 200, ...asOwner });
       assert.ok(del.rows.some(r => r.tableName === 'User' && r.operation === 'DELETE' && r.recordId === created.id));
+      assert.ok(del.rows.every(r => r.reason === 'Login no longer needed'), 'user.delete reason recorded');
 
       // Partner logins cannot manage users.
       const denied = await silent(() => userRoute.POST(req('/api/user?action=create-user', { method: 'POST', token: partnerToken, body: { name: 'x', email: `x-${tag}@test.invalid`, password: 'longenough1' } })), 'create-user by partner');

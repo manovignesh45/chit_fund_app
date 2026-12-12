@@ -18,6 +18,7 @@
 import useSWR, { type SWRConfiguration } from 'swr';
 import { invalidateDashboardCache } from '../dashboardCache';
 import { apiFetch } from './fetcher';
+import { withReason } from './reason';
 import { dropQueries, invalidate, invalidateExcept, MONEY_TAGS, type QueryTag } from './invalidate';
 import { queryKeys, registerEndpoint, type QueryKey, type QueryParams } from './keys';
 import { prefetchQuery } from './prefetch';
@@ -361,8 +362,12 @@ const today = () => new Date().toISOString().split('T')[0];
 export const chitFundWrites = {
   create: (body: ChitFundBody) => apiFetch<ChitFundRecord>(consolidated('create'), { method: 'POST', body }),
   update: (id: number, body: ChitFundBody) => apiFetch<ChitFundRecord>(consolidated('update', id), { method: 'PUT', body }),
-  /** Same request as before: DELETE with no body. Deletes the fund's members, contributions and auctions too. */
-  remove: (id: number) => apiFetch<{ success?: boolean }>(consolidated('delete', id), { method: 'DELETE' }),
+  /**
+   * DELETE with no body; `reason` (required, 5+ characters) goes in `?reason=`. Deletes the
+   * fund's members, contributions and auctions too.
+   */
+  remove: (id: number, reason: string) =>
+    apiFetch<{ success?: boolean }>(`${consolidated('delete', id)}${withReason(reason)}`, { method: 'DELETE' }),
   /** Body `{ globalMemberId, contribution }`, as the assign-member page always built it. */
   addMember: (id: number, body: { globalMemberId: number; contribution: number }) =>
     apiFetch<unknown>(consolidated('add-member', id), { method: 'POST', body }),
@@ -399,24 +404,33 @@ export const chitFundWrites = {
   /** Create a person and add them: body `{ name, contact, contribution }`. Creates a new person every time. */
   createAndAdd: (id: number, body: { name: string; contact: string; contribution: number }) =>
     apiFetch<unknown>(consolidated('add-member', id), { method: 'POST', body }),
-  /** DELETE `remove-member&memberId=` with body `{}`. Refused for members with contributions or auctions. */
-  removeMember: (id: number, memberId: number) =>
-    apiFetch<{ success?: boolean }>(`${consolidated('remove-member', id)}&memberId=${memberId}`, { method: 'DELETE', body: {} }),
+  /** DELETE `remove-member&memberId=&reason=` with body `{}`. Refused for members with contributions or auctions. */
+  removeMember: (id: number, memberId: number, reason: string) =>
+    apiFetch<{ success?: boolean }>(`${consolidated('remove-member', id)}&memberId=${memberId}${withReason(reason)}`, {
+      method: 'DELETE',
+      body: {},
+    }),
   /** POST add-contribution; refused (400) when the member already has that month. Returns the saved row. */
   addContribution: (id: number, body: Record<string, unknown>) =>
     apiFetch<ChitContribution>(consolidated('add-contribution', id), { method: 'POST', body }),
-  /** DELETE delete-contribution `{ contributionId }` (its ledger entries go with it). */
-  deleteContribution: (id: number, contributionId: number) =>
-    apiFetch<{ success?: boolean }>(consolidated('delete-contribution', id), { method: 'DELETE', body: { contributionId } }),
+  /** DELETE delete-contribution `{ contributionId }` with `?reason=` (its ledger entries go with it). */
+  deleteContribution: (id: number, contributionId: number, reason: string) =>
+    apiFetch<{ success?: boolean }>(`${consolidated('delete-contribution', id)}${withReason(reason)}`, {
+      method: 'DELETE',
+      body: { contributionId },
+    }),
   /** POST pay-contribution-balance `{ contributionId, amount, paidDate }`. Not idempotent (a second call pays again). */
   payContributionBalance: (id: number, body: { contributionId: number; amount: number; paidDate: string }) =>
     apiFetch<ChitContribution>(consolidated('pay-contribution-balance', id), { method: 'POST', body }),
   /** POST add-auction (refused when the winner already won in this fund). */
   addAuction: (id: number, body: Record<string, unknown>) =>
     apiFetch<ChitFundAuction>(consolidated('add-auction', id), { method: 'POST', body }),
-  /** DELETE delete-auction `{ auctionId }`. */
-  deleteAuction: (id: number, auctionId: number) =>
-    apiFetch<{ success?: boolean }>(consolidated('delete-auction', id), { method: 'DELETE', body: { auctionId } }),
+  /** DELETE delete-auction `{ auctionId }` with `?reason=`. */
+  deleteAuction: (id: number, auctionId: number, reason: string) =>
+    apiFetch<{ success?: boolean }>(`${consolidated('delete-auction', id)}${withReason(reason)}`, {
+      method: 'DELETE',
+      body: { auctionId },
+    }),
   /**
    * Member export: the form post the pages always made (new tab, field `memberIds` = JSON array),
    * so the server's download response opens there.

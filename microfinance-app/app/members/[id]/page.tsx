@@ -200,9 +200,9 @@ function MemberDetailView() {
     }
   };
 
-  const deleteMember = async () => {
+  const deleteMember = async (reason = '') => {
     try {
-      await memberWrites.remove(member.id);
+      await memberWrites.remove(member.id, reason);
     } catch (error) {
       toast.error(`Couldn't delete ${member.name}`, { description: errorMessage(error) ?? 'Failed to delete member.' });
       return;
@@ -227,6 +227,7 @@ function MemberDetailView() {
         description:
           'This action cannot be undone. Members associated with chit funds or loans cannot be deleted: remove them from all chit funds and loans first.',
         confirmLabel: 'Delete member',
+        requireReason: true,
         onConfirm: deleteMember,
       },
     },

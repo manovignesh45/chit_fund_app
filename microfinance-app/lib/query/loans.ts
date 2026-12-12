@@ -13,6 +13,7 @@
 import useSWR, { type SWRConfiguration } from 'swr';
 import { invalidateDashboardCache } from '../dashboardCache';
 import { apiFetch } from './fetcher';
+import { withReason } from './reason';
 import { invalidate, MONEY_TAGS, type QueryTag } from './invalidate';
 import { queryKeys, registerEndpoint, type QueryKey, type QueryParams } from './keys';
 import { prefetchQuery } from './prefetch';
@@ -187,11 +188,16 @@ export const loanWrites = {
   create: (body: Record<string, unknown>, partner: string) =>
     apiFetch<{ id: number }>(consolidated('create'), { method: 'POST', body, headers: { 'x-active-partner': partner } }),
   update: (id: number, body: Record<string, unknown>) => apiFetch<unknown>(consolidated('update', id), { method: 'PUT', body }),
-  remove: (id: number) => apiFetch<{ message?: string }>(consolidated('delete', id), { method: 'DELETE', body: { id } }),
+  /** `reason` (required, 5+ characters) is sent as `?reason=` and kept in the audit log. */
+  remove: (id: number, reason: string) =>
+    apiFetch<{ message?: string }>(`${consolidated('delete', id)}${withReason(reason)}`, { method: 'DELETE', body: { id } }),
   addRepayment: (id: number, body: AddRepaymentBody) =>
     apiFetch<{ loan?: unknown }>(consolidated('add-repayment', id), { method: 'POST', body }),
-  deleteRepayment: (id: number, repaymentId: number) =>
-    apiFetch<{ message?: string }>(consolidated('delete-repayment', id), { method: 'DELETE', body: { repaymentId } }),
+  deleteRepayment: (id: number, repaymentId: number, reason: string) =>
+    apiFetch<{ message?: string }>(`${consolidated('delete-repayment', id)}${withReason(reason)}`, {
+      method: 'DELETE',
+      body: { repaymentId },
+    }),
   /**
    * Recalculate the stored overdue figures (sent on every loan view, as before). A plain
    * fetch on purpose: it must not clear the dashboard cache like real writes do, and a

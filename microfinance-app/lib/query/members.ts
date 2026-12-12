@@ -13,6 +13,7 @@
 import useSWR, { type SWRConfiguration } from 'swr';
 import { invalidateDashboardCache } from '../dashboardCache';
 import { apiFetch, ApiError } from './fetcher';
+import { withReason } from './reason';
 import { dropQueries, invalidate, invalidateExcept, type QueryTag } from './invalidate';
 import { queryKeys, type QueryKey, type QueryParams } from './keys';
 import { prefetchQuery } from './prefetch';
@@ -181,8 +182,12 @@ async function download(response: Response, fallbackName: string): Promise<void>
 export const memberWrites = {
   create: (body: MemberBody) => apiFetch<MemberRecord>(consolidated('create'), { method: 'POST', body }),
   update: (id: number, body: MemberBody) => apiFetch<MemberRecord>(consolidated('update', id), { method: 'PUT', body }),
-  /** Same request as before: DELETE with `{}` as the body. The server refuses members with loans or chit funds (400). */
-  remove: (id: number) => apiFetch<{ message?: string }>(consolidated('delete', id), { method: 'DELETE', body: {} }),
+  /**
+   * DELETE with `{}` as the body and the reason (required, 5+ characters) as `?reason=`.
+   * The server refuses members with loans or chit funds (400).
+   */
+  remove: (id: number, reason: string) =>
+    apiFetch<{ message?: string }>(`${consolidated('delete', id)}${withReason(reason)}`, { method: 'DELETE', body: {} }),
   /** POST /api/members/export with `{ memberIds }` (a plain fetch, as before), then download the workbook. */
   exportMembers: async (memberIds: number[]): Promise<void> => {
     const response = await fetch('/api/members/export', {

@@ -74,9 +74,9 @@ function Users() {
   const rows = users.data?.users ?? [];
   const assignedPartnerIds = new Set(rows.filter((u) => u.partnerId).map((u) => u.partnerId));
 
-  const deleteUser = async (user: AppUser) => {
+  const deleteUser = async (user: AppUser, reason: string) => {
     try {
-      await userWrites.remove(user.id);
+      await userWrites.remove(user.id, reason);
     } catch (error) {
       toast.error(`Couldn't delete ${user.name}'s login`, { description: errorMessage(error) ?? 'Failed to delete user' });
       return;
@@ -185,8 +185,9 @@ function Users() {
         title={deleting ? `Delete login account for "${deleting.name}"?` : 'Delete login account?'}
         description="This cannot be undone. The partner's records stay; only their login is removed."
         confirmLabel="Delete login"
-        onConfirm={async () => {
-          if (deleting) await deleteUser(deleting);
+        requireReason
+        onConfirm={async (reason = '') => {
+          if (deleting) await deleteUser(deleting, reason);
         }}
       />
     </div>

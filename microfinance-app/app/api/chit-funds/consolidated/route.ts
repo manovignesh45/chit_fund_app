@@ -12,6 +12,7 @@ import { parseListParams, type SortTarget } from '../../../../lib/list/server';
 import { buildMeta, MAX_PAGE_SIZE } from '../../../../lib/list/types';
 import { PublicError, errorResponse } from '../../../../lib/apiError';
 import { auditContext } from '../../../../lib/audit/context';
+import { requireDeleteReason } from '../../../../lib/audit/reason';
 import { setAuditContext, withAudit } from '../../../../lib/audit/withAudit';
 
 // Use ISR with a 5-minute revalidation period
@@ -1967,6 +1968,8 @@ async function deleteChitFund(request: NextRequest, id: number, currentUserId: n
   // Deletion order matters due to foreign key constraints! One audited transaction, so every
   // cascaded row is logged with its full old values under the same txId.
   const ctx = await auditContext(request, 'chitfund.delete');
+  const missingReason = requireDeleteReason(ctx);
+  if (missingReason) return missingReason;
   await withAudit(ctx, async (tx) => {
     // First, delete all contributions tied to the chit fund
     await tx.contribution.deleteMany({
@@ -2062,6 +2065,8 @@ async function deleteMember(request: NextRequest, id: number, memberId: number, 
 
   // Delete the member
   const ctx = await auditContext(request, 'chitfund.member.delete');
+  const missingReason = requireDeleteReason(ctx);
+  if (missingReason) return missingReason;
   await withAudit(ctx, (tx) => tx.member.delete({
     where: { id: memberId },
   }));
@@ -2114,6 +2119,8 @@ async function removeMemberFromChitFund(request: NextRequest, id: number, member
 
   // Delete the member from the chit fund
   const ctx = await auditContext(request, 'chitfund.member.remove');
+  const missingReason = requireDeleteReason(ctx);
+  if (missingReason) return missingReason;
   await withAudit(ctx, (tx) => tx.member.delete({
     where: { id: memberId },
   }));
@@ -2141,6 +2148,8 @@ async function deleteContribution(request: NextRequest, id: number, currentUserI
     // Set inside the transaction callback once ledger entries have been removed; read after it commits.
     const afterCommit: { recalculateFrom: { date: Date; id: number } | null } = { recalculateFrom: null };
     const ctx = await auditContext(request, 'contribution.delete');
+    const missingReason = requireDeleteReason(ctx);
+    if (missingReason) return missingReason;
 
     await prisma.$transaction(async (tx) => {
       await setAuditContext(tx, ctx);
@@ -2226,7 +2235,12 @@ async function deleteAuction(request: NextRequest, id: number, currentUserId: nu
   }
 
   try {
+    // Set inside the transaction callback once the ledger entry has been removed; read after it commits.
+    const afterCommit: { recalculateFrom: { date: Date; id: number } | null } = { recalculateFrom: null };
     const ctx = await auditContext(request, 'auction.delete');
+    const missingReason = requireDeleteReason(ctx);
+    if (missingReason) return missingReason;
+
     await prisma.$transaction(async (tx) => {
       await setAuditContext(tx, ctx);
       // 1. Fetch the auction to get its transactionId
@@ -2247,9 +2261,6 @@ async function deleteAuction(request: NextRequest, id: number, currentUserId: nu
         throw new PublicError('Auction not found or does not belong to this chit fund', 404);
       }
 
-      const deletedTransactionDate = auction.transaction?.date || new Date();
-      const deletedTransactionId = auction.transaction?.id || 0;
-
       // 2. Delete the associated transaction if it exists
       if (auction.transactionId) {
         await tx.transaction.delete({
@@ -2262,15 +2273,23 @@ async function deleteAuction(request: NextRequest, id: number, currentUserId: nu
         where: { id: parseInt(auctionId) },
       });
 
-      // 4. Recalculate balances for all subsequent transactions
+      // 4. Note where running balances have to be recalculated from: the ledger entry removed.
       if (auction.transaction) {
-        await recalculateBalancesAfterDeletion(
-          currentUserId,
-          deletedTransactionDate,
-          deletedTransactionId
-        );
+        afterCommit.recalculateFrom = { date: auction.transaction.date, id: auction.transaction.id };
       }
-    });
+    }, BALANCE_WRITE_TRANSACTION);
+
+    // 5. Recalculate balances for all subsequent transactions, once the deletion has committed.
+    // The recalculation writes through the shared client, outside this transaction. Running it
+    // before the commit meant a slow run could time the transaction out and undo the deletion
+    // while leaving the recalculated balances in place.
+    if (afterCommit.recalculateFrom) {
+      await recalculateBalancesAfterDeletion(
+        currentUserId,
+        afterCommit.recalculateFrom.date,
+        afterCommit.recalculateFrom.id
+      );
+    }
 
     return NextResponse.json({ success: true });
   } catch (error) {

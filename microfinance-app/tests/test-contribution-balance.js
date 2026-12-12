@@ -80,7 +80,8 @@ if (integration) test('database workflow: part and full balance payments, ledger
     } finally { Module._load = originalLoad; }
 
     const call = (method, action, body) => route[method](new Request(`http://localhost/api/chit-funds/consolidated?action=${action}&id=${fund.id}`, {
-      method, headers: { 'Content-Type': 'application/json', 'x-active-partner': 'Me' }, body: JSON.stringify(body),
+      method, body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', 'x-active-partner': 'Me', ...(method === 'DELETE' ? { 'x-audit-reason': 'Balance test cleanup' } : {}) },
     }));
     const ledger = () => db.transaction.findMany({ where: { createdById: owner.id }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
     const row = (id) => db.contribution.findUnique({ where: { id } });

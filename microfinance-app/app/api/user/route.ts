@@ -5,6 +5,7 @@ import { SignJWT, jwtVerify } from 'jose';
 import { isPrimaryAdmin, getActorUserId } from '../../../lib/auth';
 import { ensurePartnerLoginUsers, findPartnerLoginUser, getLoginPartners, findUserByEmailOrUsername } from '../../../lib/partnerLogins';
 import { auditContext, type AuditContext } from '../../../lib/audit/context';
+import { requireDeleteReason } from '../../../lib/audit/reason';
 import { withAudit, recordEvent } from '../../../lib/audit/withAudit';
 
 // Every failed sign-in (no such account, a role that may not sign in, an inactive partner,
@@ -535,6 +536,8 @@ const handlers = {
       }
 
       const ctx = await auditContext(req, 'user.delete');
+      const missingReason = requireDeleteReason(ctx);
+      if (missingReason) return missingReason;
       await withAudit(ctx, (tx) => tx.user.delete({ where: { id: userToDelete.id } }));
 
       return NextResponse.json({ success: true });
