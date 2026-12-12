@@ -3,7 +3,8 @@
 /**
  * Member detail (Detail template): header, key-figure strip, tabs in ?tab=, panels.
  *
- * Tabs: overview (default) · dues · chit-funds · loans · timeline. Old links still work:
+ * Tabs: overview (default) · dues · chit-funds · loans · timeline · history (audit log of the member,
+ * their chit memberships and loans; loads when first opened). Old links still work:
  * ?tab=details opens Overview and ?tab=payments opens Timeline (rewritten once, with replace).
  *
  * Requests on view, in parallel and often already preloaded from the list row (prefetchMember):
@@ -42,6 +43,7 @@ import {
 import { toast } from '@/lib/toast';
 import DueAccountCard from '@/app/components/dues/DueAccountCard';
 import SwipeableTabs from '@/app/components/SwipeableTabs';
+import { RecordHistoryPanel, RecordHistorySkeleton } from '@/app/components/audit/RecordHistoryPanel';
 import { useListParams } from '@/lib/list/useListParams';
 import { normaliseListResponse, useListQuery } from '@/lib/list/useListQuery';
 import { queryKeys } from '@/lib/query/keys';
@@ -89,7 +91,7 @@ import { UrlTabs, useUrlTabs } from '@/components/kit/url-tabs';
 
 const MemberFormDialog = dynamic(() => import('@/app/components/members/MemberForm'), { ssr: false });
 
-const TABS = ['overview', 'dues', 'chit-funds', 'loans', 'timeline'] as const;
+const TABS = ['overview', 'dues', 'chit-funds', 'loans', 'timeline', 'history'] as const;
 type Tab = (typeof TABS)[number];
 const NON_RECOVERABLE = 'Non-Recoverable';
 
@@ -319,6 +321,7 @@ function MemberDetailView() {
           { value: 'chit-funds', label: 'Chit funds', count: member._count.chitFundMembers },
           { value: 'loans', label: 'Loans', count: member._count.loans },
           { value: 'timeline', label: 'Timeline' },
+          { value: 'history', label: 'History' },
         ]}
       />
 
@@ -344,6 +347,14 @@ function MemberDetailView() {
             <SectionCard title="Timeline">
               <Skeleton className="h-40 w-full" />
             </SectionCard>
+          )
+        )}
+        {panel(
+          'history',
+          visited.has('history') ? (
+            <RecordHistoryPanel table="GlobalMember" recordId={member.id} noun="member" related="chit fund memberships and their contributions, loans and their repayments" />
+          ) : (
+            <RecordHistorySkeleton />
           )
         )}
       </SwipeableTabs>

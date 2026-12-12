@@ -25,6 +25,8 @@
  *   source     app | system | db
  *   q          any row of the event: record id ("57" or "#57"), or text in actor name, action,
  *              reason, request id or a `name` column of the data
+ *   kind       changes (DEFAULT: everything except sign-ins and exports; the baseline snapshot
+ *              counts as a change) | signins (auth.*) | exports (export.*) | everything ('all' too)
  *   order      'desc' (default, newest first) | 'asc'
  * All values are bound parameters; only whitelisted constants are spliced into SQL.
  */
@@ -33,13 +35,17 @@ import prisma from './prisma';
 import { buildMeta, MAX_PAGE_SIZE, type ListMeta, type SortOrder } from './list/types';
 import {
   ACTION_ENTITIES,
+  AUDIT_DEFAULT_KIND,
   AUDIT_ENTITIES,
+  AUDIT_KINDS,
+  AUDIT_RECORD_SCOPES,
   AUDIT_OPERATIONS,
   AUDIT_SOURCES,
   AUDITED_TABLES,
   FK_NULLABLE_FIELDS,
   FK_TABLES,
   TABLE_ENTITY,
+  countChildren,
   entityOf,
   groupRowsIntoEvents,
   opKeyOf,
@@ -47,7 +53,9 @@ import {
   type AuditChildCount,
   type AuditEntity,
   type AuditEvent,
+  type AuditKind,
   type AuditOpKey,
+  type AuditRecordScope,
   type AuditRefs,
   type AuditRow,
 } from './auditFormat';
@@ -55,7 +63,10 @@ import {
 export const AUDIT_LIST_SORTS = ['time'] as const;
 export const AUDIT_EXPORT_MAX_EVENTS = 10_000;
 export const AUDIT_EVENT_MAX_ROWS = 500;
+/** Record history: at most this many non-snapshot rows (newest kept) … */
 export const AUDIT_RECORD_MAX_ROWS = 2_000;
+/** … and this many baseline SNAPSHOT rows (fetched without their data, only counted). */
+export const AUDIT_RECORD_MAX_SNAPSHOT_ROWS = 20_000;
 
 export interface AuditListQuery {
   page: number;
@@ -68,6 +79,7 @@ export interface AuditListQuery {
   entity: AuditEntity | null;
   operation: AuditOpKey | null;
   source: (typeof AUDIT_SOURCES)[number] | null;
+  kind: AuditKind;
   sort: 'time';
   order: SortOrder;
 }
@@ -130,6 +142,10 @@ export function parseAuditListQuery(searchParams: SearchParamsLike): AuditListQu
     actor = Number(rawActor);
   }
 
+  // 'all' means everything here (param() would turn it into "no filter", i.e. the default).
+  const rawKind = (searchParams.get('kind') ?? '').trim();
+  const kind: AuditKind = rawKind === 'all' ? 'everything' : oneOf(rawKind || null, AUDIT_KINDS, 'kind') ?? AUDIT_DEFAULT_KIND;
+
   const sort = param(searchParams, 'sort');
   if (sort !== null && !(AUDIT_LIST_SORTS as readonly string[]).includes(sort)) throw new AuditQueryError('Invalid sort');
   const order = param(searchParams, 'order');
@@ -145,6 +161,7 @@ export function parseAuditListQuery(searchParams: SearchParamsLike): AuditListQu
     entity: oneOf(param(searchParams, 'entity'), AUDIT_ENTITIES, 'entity'),
     operation: oneOf(param(searchParams, 'operation'), AUDIT_OPERATIONS, 'operation'),
     source: oneOf(param(searchParams, 'source'), AUDIT_SOURCES, 'source'),
+    kind,
     sort: 'time',
     order: order === 'asc' ? 'asc' : 'desc',
   };
@@ -152,7 +169,7 @@ export function parseAuditListQuery(searchParams: SearchParamsLike): AuditListQu
 
 /** The filters of a query as plain values (export file, export.audit event details). */
 export function describeFilters(query: AuditListQuery): Record<string, string | number> {
-  const out: Record<string, string | number> = {};
+  const out: Record<string, string | number> = { kind: query.kind };
   for (const name of ['q', 'from', 'to', 'actor', 'entity', 'operation', 'source'] as const) {
     const value = query[name];
     if (value !== null && value !== undefined) out[name] = value;
@@ -249,6 +266,9 @@ export function toAuditRow(r: RawRow): AuditRow {
 
 function eventFilters(query: AuditListQuery): Prisma.Sql {
   const conditions: Prisma.Sql[] = [];
+  if (query.kind === 'changes') conditions.push(Prisma.sql`ev.entity IS DISTINCT FROM 'auth' AND ev.entity IS DISTINCT FROM 'export'`);
+  else if (query.kind === 'signins') conditions.push(Prisma.sql`ev.entity = 'auth'`);
+  else if (query.kind === 'exports') conditions.push(Prisma.sql`ev.entity = 'export'`);
   if (query.entity) conditions.push(Prisma.sql`ev.entity = ${query.entity}`);
   if (query.operation) conditions.push(Prisma.sql`ev.op = ${query.operation}`);
   if (query.source) conditions.push(Prisma.sql`ev.source = ${query.source}`);
@@ -486,6 +506,9 @@ export const RECORD_RELATIONS: Partial<Record<AuditedTable, Relation[]>> = {
   GlobalMember: [
     { table: 'Member', fk: 'globalMemberId' },
     { table: 'Loan', fk: 'borrowerId' },
+    // So a repayment or contribution headlines its own event (not "edited Loan: remaining").
+    { table: 'Repayment', fk: 'loanId', parent: 'Loan' },
+    { table: 'Contribution', fk: 'memberId', parent: 'Member' },
   ],
   Member: [
     { table: 'Contribution', fk: 'memberId' },
@@ -508,23 +531,54 @@ export const RECORD_RELATIONS: Partial<Record<AuditedTable, Relation[]>> = {
   Partner: [{ table: 'User', fk: 'partnerId' }],
 };
 
+export interface AuditRecordQuery {
+  page: number;
+  pageSize: number;
+  /** 'related' (default): the record and its child records; 'record': events touching the record itself. */
+  scope: AuditRecordScope;
+}
+
 export interface AuditRecordHistory {
   table: AuditedTable;
   recordId: number;
-  /** Events touching the record or its children, newest first (built from the related rows only). */
+  scope: AuditRecordScope;
+  /**
+   * One page of events touching the record (scope 'record') or the record or its children (scope
+   * 'related'), newest first, built from the related rows only. The baseline SNAPSHOT rows are
+   * collapsed into ONE event per snapshot transaction ("Baseline at go-live"): its primary row is
+   * the record's own SNAPSHOT row (recordSnapshot: true) when there is one, and rowCount /
+   * children count the related snapshot rows without returning them.
+   */
   events: AuditEvent[];
+  /** Paging over events (list contract). */
+  meta: ListMeta;
+  summary: {
+    historyStart: string | null;
+    /** Events per scope, for the scope switch. */
+    counts: Record<AuditRecordScope, number>;
+  };
   /** The record's own rows, oldest first (SNAPSHOT/INSERT … DELETE). */
   rows: AuditRow[];
-  /** Rows of related child records, oldest first. */
+  /** Non-snapshot rows of related child records in this page's events, oldest first. */
   childRows: AuditRow[];
   /** The record's last known state (DELETE: its oldData), or null if never logged. */
   lastKnown: Record<string, unknown> | null;
   deleted: boolean;
+  /** True when the row caps were hit (the newest rows are kept). */
   truncated: boolean;
 }
 
 export function isAuditedTable(value: string | null): value is AuditedTable {
   return value !== null && (AUDITED_TABLES as readonly string[]).includes(value);
+}
+
+/** Paging (lenient, list contract) and scope (whitelisted) of action=record. */
+export function parseRecordQuery(searchParams: SearchParamsLike): AuditRecordQuery {
+  return {
+    page: positiveInt(searchParams.get('page'), 1),
+    pageSize: Math.min(positiveInt(searchParams.get('pageSize'), 10), MAX_PAGE_SIZE),
+    scope: oneOf(param(searchParams, 'scope'), AUDIT_RECORD_SCOPES, 'scope') ?? 'related',
+  };
 }
 
 function idsOf(rows: AuditRow[], table: string): number[] {
@@ -544,62 +598,138 @@ function refValues(rows: AuditRow[], table: string, field: string): number[] {
 }
 
 /**
- * History of one record plus the child rows that reference it (RECORD_RELATIONS), scoped to the
- * owner. Deleted records keep their history: the DELETE row's oldData is `lastKnown`.
+ * Columns of a baseline SNAPSHOT row without its data: only the link fields later relations
+ * follow (`keys`) are kept in newData, so a chit fund's hundreds of snapshot rows stay small.
  */
-export async function getRecordHistory(owner: number, table: AuditedTable, recordId: number): Promise<AuditRecordHistory> {
-  const own = (
-    await prisma.$queryRaw<RawRow[]>`
+function snapshotColumns(keys: readonly string[]): Prisma.Sql {
+  const data = keys.length
+    ? Prisma.sql`jsonb_build_object(${Prisma.join(keys.map((k) => Prisma.sql`${k}::text, a."newData" -> ${k}::text`))})`
+    : Prisma.sql`NULL::jsonb`;
+  return Prisma.sql`a.id, a."occurredAt", a."txId", NULL::text AS "requestId", a.source, a.action, a.reason, a."actorUserId",
+    a."actorName", a."actorPartnerId", a."dataOwnerId", NULL::text AS ip, NULL::text AS "userAgent", NULL::text AS "dbUser",
+    a."tableName", a."recordId", a.operation, NULL::jsonb AS "oldData", ${data} AS "newData", a."changedFields"`;
+}
+
+const byNewest = (a: AuditEvent, b: AuditEvent) => (a.occurredAt < b.occurredAt ? 1 : a.occurredAt > b.occurredAt ? -1 : b.primary.id - a.primary.id);
+
+/**
+ * History of one record plus the child rows that reference it (RECORD_RELATIONS), scoped to the
+ * owner, one page of events at a time. Deleted records keep their history: the DELETE row's
+ * oldData is `lastKnown`. Each relation query keeps the newest rows when a cap is hit.
+ */
+export async function getRecordHistory(
+  owner: number,
+  table: AuditedTable,
+  recordId: number,
+  query: AuditRecordQuery = { page: 1, pageSize: 10, scope: 'related' }
+): Promise<AuditRecordHistory> {
+  const relations = RECORD_RELATIONS[table] ?? [];
+  const [ownRaw, historyStart] = await Promise.all([
+    prisma.$queryRaw<RawRow[]>`
       SELECT ${ROW_COLUMNS} FROM "AuditLog" a
       WHERE a."tableName" = ${table} AND a."recordId" = ${recordId} AND a."dataOwnerId" = ${owner}
-      ORDER BY a.id LIMIT ${AUDIT_RECORD_MAX_ROWS}`
-  ).map(toAuditRow);
+      ORDER BY a.id DESC LIMIT ${AUDIT_RECORD_MAX_ROWS + 1}`,
+    getHistoryStart(owner),
+  ]);
+  let truncated = ownRaw.length > AUDIT_RECORD_MAX_ROWS;
+  const own = ownRaw.slice(0, AUDIT_RECORD_MAX_ROWS).map(toAuditRow).reverse();
 
+  /** Every related row found so far (snapshot rows without data), for later relations. */
   const all: AuditRow[] = [...own];
   const seen = new Set(own.map((r) => r.id));
-  let truncated = own.length >= AUDIT_RECORD_MAX_ROWS;
+  let changeBudget = AUDIT_RECORD_MAX_ROWS - own.filter((r) => r.operation !== 'SNAPSHOT').length;
+  let snapshotBudget = AUDIT_RECORD_MAX_SNAPSHOT_ROWS;
 
-  for (const relation of RECORD_RELATIONS[table] ?? []) {
-    if (all.length >= AUDIT_RECORD_MAX_ROWS) {
-      truncated = true;
-      break;
-    }
-    const limit = AUDIT_RECORD_MAX_ROWS - all.length;
-    let found: RawRow[] = [];
+  for (const relation of relations) {
+    let match: Prisma.Sql;
     if ('fk' in relation) {
       const parents = relation.parent ? idsOf(all, relation.parent) : [recordId];
       if (!parents.length) continue;
       const keys = parents.map(String);
-      found = await prisma.$queryRaw<RawRow[]>`
-        SELECT ${ROW_COLUMNS} FROM "AuditLog" a
-        WHERE a."tableName" = ${relation.table} AND a."dataOwnerId" = ${owner}
-          AND (a."newData" ->> ${relation.fk} = ANY(${keys}::text[]) OR a."oldData" ->> ${relation.fk} = ANY(${keys}::text[]))
-        ORDER BY a.id LIMIT ${limit}`;
+      match = Prisma.sql`(a."newData" ->> ${relation.fk} = ANY(${keys}::text[]) OR a."oldData" ->> ${relation.fk} = ANY(${keys}::text[]))`;
     } else {
       const ids = refValues(all, relation.from, relation.ref);
       if (!ids.length) continue;
-      found = await prisma.$queryRaw<RawRow[]>`
-        SELECT ${ROW_COLUMNS} FROM "AuditLog" a
-        WHERE a."tableName" = ${relation.table} AND a."recordId" = ANY(${ids}::int[]) AND a."dataOwnerId" = ${owner}
-        ORDER BY a.id LIMIT ${limit}`;
+      match = Prisma.sql`a."recordId" = ANY(${ids}::int[])`;
     }
-    if (found.length >= limit) truncated = true;
-    for (const raw of found) {
+    // Link fields later relations read from this table's rows.
+    const keys = relations.filter((r): r is Extract<Relation, { ref: string }> => 'ref' in r && r.from === relation.table).map((r) => r.ref);
+    const where = Prisma.sql`a."tableName" = ${relation.table} AND a."dataOwnerId" = ${owner} AND ${match}`;
+    const found = await prisma.$queryRaw<RawRow[]>`
+      (SELECT ${ROW_COLUMNS} FROM "AuditLog" a WHERE ${where} AND a.operation <> 'SNAPSHOT'
+        ORDER BY a.id DESC LIMIT ${Math.max(changeBudget, 0) + 1})
+      UNION ALL
+      (SELECT ${snapshotColumns(keys)} FROM "AuditLog" a WHERE ${where} AND a.operation = 'SNAPSHOT'
+        ORDER BY a.id DESC LIMIT ${Math.max(snapshotBudget, 0) + 1})`;
+    const changes = found.filter((r) => r.operation !== 'SNAPSHOT');
+    const snaps = found.filter((r) => r.operation === 'SNAPSHOT');
+    if (changes.length > Math.max(changeBudget, 0) || snaps.length > Math.max(snapshotBudget, 0)) truncated = true;
+    for (const raw of [...changes.slice(0, Math.max(changeBudget, 0)), ...snaps.slice(0, Math.max(snapshotBudget, 0))]) {
       const row = toAuditRow(raw);
       if (seen.has(row.id)) continue;
       seen.add(row.id);
       all.push(row);
+      if (row.operation === 'SNAPSHOT') snapshotBudget--;
+      else changeBudget--;
     }
   }
 
-  const refs = await resolveRefs(owner, all);
+  const isOwn = (r: AuditRow) => r.tableName === table && r.recordId === recordId;
+
+  // Events: changes grouped by txId; the baseline snapshot rows collapsed, one event per txId.
+  const changeRows = all.filter((r) => r.operation !== 'SNAPSHOT');
+  const snapshotsByTx = new Map<string, AuditRow[]>();
+  for (const r of all) {
+    if (r.operation !== 'SNAPSHOT') continue;
+    const list = snapshotsByTx.get(r.txId);
+    if (list) list.push(r);
+    else snapshotsByTx.set(r.txId, [r]);
+  }
+  const rowsByTx = new Map<string, AuditRow[]>();
+  for (const r of changeRows) {
+    const list = rowsByTx.get(r.txId);
+    if (list) list.push(r);
+    else rowsByTx.set(r.txId, [r]);
+  }
+  const events: AuditEvent[] = groupRowsIntoEvents(changeRows);
+  for (const [txId, list] of snapshotsByTx) {
+    list.sort((a, b) => a.id - b.id);
+    const ownSnapshot = list.find(isOwn) ?? null;
+    const primary = ownSnapshot ?? list[0];
+    events.push({
+      txId,
+      occurredAt: primary.occurredAt,
+      rowCount: list.length,
+      primary,
+      entity: entityOf(primary),
+      op: opKeyOf(primary.operation),
+      children: countChildren(list, primary),
+      refs: {},
+      ...(ownSnapshot ? { recordSnapshot: true } : {}),
+    });
+    // Only the record's own snapshot row travels with the page (names for its headline).
+    rowsByTx.set(txId, [ownSnapshot ?? primary]);
+  }
+  events.sort(byNewest);
+  const ownTx = new Set(own.map((r) => r.txId));
+  const recordEvents = events.filter((e) => ownTx.has(e.txId));
+  const scoped = query.scope === 'record' ? recordEvents : events;
+
+  const { page, pageSize } = query;
+  const pageEvents = scoped.slice((page - 1) * pageSize, page * pageSize);
+  const pageRows = pageEvents.flatMap((e) => rowsByTx.get(e.txId) ?? [e.primary]);
+  const refs = await resolveRefs(owner, pageRows);
   const last = own[own.length - 1] ?? null;
+  const pageTx = new Set(pageEvents.map((e) => e.txId));
   return {
     table,
     recordId,
-    events: groupRowsIntoEvents(all, refs).map((event) => ({ ...event, refs: pickRefs(refs, all.filter((r) => r.txId === event.txId)) })),
+    scope: query.scope,
+    events: pageEvents.map((event) => ({ ...event, refs: pickRefs(refs, rowsByTx.get(event.txId) ?? [event.primary]) })),
+    meta: buildMeta({ page, pageSize, totalCount: scoped.length, sort: 'time', order: 'desc' }),
+    summary: { historyStart, counts: { related: events.length, record: recordEvents.length } },
     rows: own,
-    childRows: all.filter((r) => !(r.tableName === table && r.recordId === recordId)).sort((a, b) => a.id - b.id),
+    childRows: changeRows.filter((r) => !isOwn(r) && pageTx.has(r.txId)).sort((a, b) => a.id - b.id),
     lastKnown: last ? (last.operation === 'DELETE' ? last.oldData : last.newData ?? last.oldData) : null,
     deleted: last?.operation === 'DELETE',
     truncated,

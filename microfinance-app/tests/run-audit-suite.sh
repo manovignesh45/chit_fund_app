@@ -14,7 +14,8 @@
 #   3. test-audit-no-db-source.js        no source='db' rows except the wiring suites' fixture setup;
 #                                         runs BEFORE the suites that write without context on purpose
 #   4. delete-reason/trigger/context/    integration suites (these write raw fixtures and
-#      recovery/balance                  unattributed rows deliberately)
+#      list/recovery/balance             unattributed rows deliberately; test-audit-list.js's
+#                                         plain-Prisma fixtures are source='db' rows)
 #   5. plain (in-memory) suites
 # Prints a pass/fail table and exits non-zero if any suite failed.
 set -uo pipefail
@@ -61,6 +62,7 @@ SUITES=(
   "test-audit-delete-reason.js --integration"
   "test-audit-triggers.js --integration"
   "test-audit-context.js --integration"
+  "test-audit-list.js --integration"
   "test-loan-recovery.js --integration"
   "test-contribution-balance.js --integration"
   "test-manual-transactions.js"

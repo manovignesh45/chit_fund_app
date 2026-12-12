@@ -4,9 +4,11 @@
  * Audit log (List template): every create, edit and delete on the org's records, plus sign-ins
  * and exports, newest first. One row per event (the rows of one database transaction); the
  * server groups and pages them in SQL (lib/auditList.ts), so filters and counts cover the whole
- * log. List state is in the URL (q, entity, actor, operation, source, from, to, order, page,
- * pageSize). A row opens the event sheet: field diff, the full record for creates and deletes,
- * the cascaded rows and the technical details. Any admin or partner login of the org can read it.
+ * log. List state is in the URL (kind, q, entity, actor, operation, source, from, to, order, page,
+ * pageSize). `kind` picks Changes (default, omitted from the URL; includes the baseline snapshot),
+ * Sign-ins, Exports or Everything; the export honours it like every other filter. A row opens the
+ * event sheet: field diff, the full record for creates and deletes, the cascaded rows and the
+ * technical details. Any admin or partner login of the org can read it.
  */
 import * as React from 'react';
 import dynamic from 'next/dynamic';
@@ -20,16 +22,17 @@ import { queryKeys } from '@/lib/query/keys';
 import { prefetchQuery, whenIdle } from '@/lib/query/prefetch';
 import { AUDIT, auditExportUrl, useAuditActors, type AuditListSummary } from '@/lib/query/audit';
 import {
+  AUDIT_DEFAULT_KIND,
   AUDIT_ENTITIES,
   AUDIT_ENTITY_LABELS,
+  AUDIT_KIND_LABELS,
+  AUDIT_KINDS,
   AUDIT_OPERATIONS,
   AUDIT_OPERATION_LABELS,
   AUDIT_SOURCE_LABELS,
   AUDIT_SOURCES,
-  capitalize,
-  childrenSummary,
-  describeEvent,
   type AuditEvent,
+  type AuditKind,
 } from '@/lib/auditFormat';
 
 import { Button } from '@/components/ui/button';
@@ -42,50 +45,28 @@ import { ListToolbar } from '@/components/kit/list-toolbar';
 import { NativeSelect } from '@/components/kit/native-select';
 import { PageContainer } from '@/components/kit/page-container';
 import { iconOnPhone, PageHeader } from '@/components/kit/page-header';
-import { DateRangePicker, describePeriod } from '@/components/kit/period-picker';
+import { DateRangePicker, describePeriod, SegmentedControl } from '@/components/kit/period-picker';
 import { SearchInput } from '@/components/kit/search-input';
-import { ActorLabel, OperationBadge, OperationDot } from '../components/audit/audit-bits';
+import { ActorLabel, EventSummary, EventTime, OperationBadge } from '../components/audit/audit-bits';
 
 const AuditEventSheet = dynamic(() => import('../components/audit/AuditEventSheet'), { ssr: false });
 
-const FILTERS = ['entity', 'actor', 'operation', 'source', 'from', 'to'] as const;
+const FILTERS = ['kind', 'entity', 'actor', 'operation', 'source', 'from', 'to'] as const;
 type Filter = (typeof FILTERS)[number];
 const SORTS = ['time'] as const;
 
-const ENTITY_OPTIONS = [{ value: ALL, label: 'All records' }, ...AUDIT_ENTITIES.map((e) => ({ value: e, label: AUDIT_ENTITY_LABELS[e] }))];
+// Sign-ins and exports have their own `kind`; the record type filter lists record entities only.
+const RECORD_ENTITIES = AUDIT_ENTITIES.filter((e) => e !== 'auth' && e !== 'export');
+const ENTITY_OPTIONS = [{ value: ALL, label: 'All records' }, ...RECORD_ENTITIES.map((e) => ({ value: e, label: AUDIT_ENTITY_LABELS[e] }))];
+const KIND_OPTIONS = AUDIT_KINDS.map((k) => ({ value: k, label: AUDIT_KIND_LABELS[k] }));
+const KIND_CHIPS: Record<AuditKind, string> = { changes: 'Changes', signins: 'Sign-ins only', exports: 'Exports only', everything: 'Everything' };
+const isKind = (value: string | null): value is AuditKind => !!value && (AUDIT_KINDS as readonly string[]).includes(value);
 const OPERATION_OPTIONS = [{ value: ALL, label: 'Any change' }, ...AUDIT_OPERATIONS.map((o) => ({ value: o, label: AUDIT_OPERATION_LABELS[o] }))];
 const SOURCE_OPTIONS = [{ value: ALL, label: 'Anywhere' }, ...AUDIT_SOURCES.map((s) => ({ value: s, label: AUDIT_SOURCE_LABELS[s] }))];
 const SORT_OPTIONS = [
   { value: 'default', label: 'Newest first' },
   { value: 'time:asc', label: 'Oldest first' },
 ];
-
-function EventTime({ value }: { value: string }) {
-  return (
-    <time dateTime={value} className="whitespace-nowrap tabular-nums">
-      {formatDate(value, { withTime: true })}
-    </time>
-  );
-}
-
-/** Headline, cascaded rows and reason for one event. */
-function EventSummary({ event, compact = false }: { event: AuditEvent; compact?: boolean }) {
-  const extra = event.primary.operation === 'SNAPSHOT' ? '' : childrenSummary(event.children);
-  return (
-    <div className="min-w-0 space-y-0.5">
-      <p className="break-words text-sm text-foreground">
-        {compact ? null : <OperationDot operation={event.primary.operation} />}
-        {capitalize(describeEvent(event))}
-      </p>
-      {extra ? <p className="text-xs text-muted-foreground">Also: {extra}</p> : null}
-      {event.primary.reason ? (
-        <p className="break-words text-xs text-muted-foreground">
-          <span className="font-medium text-foreground">Reason:</span> {event.primary.reason}
-        </p>
-      ) : null}
-    </div>
-  );
-}
 
 export default function AuditPage() {
   return (
@@ -96,8 +77,10 @@ export default function AuditPage() {
 }
 
 function AuditList() {
-  const list = useListParams<Filter>({ id: 'audit', filters: FILTERS, sortable: SORTS });
+  const list = useListParams<Filter>({ id: 'audit', filters: FILTERS, sortable: SORTS, defaults: { kind: AUDIT_DEFAULT_KIND } });
   const p = list.params;
+  const kind: AuditKind = isKind(p.kind) ? p.kind : AUDIT_DEFAULT_KIND;
+  const noRecordType = kind === 'signins' || kind === 'exports';
   const query = useListQuery<AuditEvent, AuditListSummary>(AUDIT, list, { itemsKey: 'events' });
   const meta = query.meta;
   const actors = useAuditActors();
@@ -154,6 +137,7 @@ function AuditList() {
 
   const chipLabel = (name: string, value: string): string => {
     if (name === 'q') return `Search: ${value}`;
+    if (name === 'kind') return isKind(value) ? KIND_CHIPS[value] : value;
     if (name === 'entity') return AUDIT_ENTITY_LABELS[value as keyof typeof AUDIT_ENTITY_LABELS] ?? value;
     if (name === 'actor') return `By ${actorLabel(value)}`;
     if (name === 'operation') return AUDIT_OPERATION_LABELS[value as keyof typeof AUDIT_OPERATION_LABELS] ?? value;
@@ -168,6 +152,14 @@ function AuditList() {
     onRemove: () => list.setParams({ [f.name]: null } as Parameters<typeof list.setParams>[0]),
   }));
   const filterCount = (p.from ? 1 : 0) + (p.to ? 1 : 0) + (p.actor ? 1 : 0) + (p.operation ? 1 : 0) + (p.source ? 1 : 0);
+
+  const entityOptions =
+    p.entity && !ENTITY_OPTIONS.some((o) => o.value === p.entity)
+      ? [...ENTITY_OPTIONS, { value: p.entity, label: AUDIT_ENTITY_LABELS[p.entity as keyof typeof AUDIT_ENTITY_LABELS] ?? p.entity }]
+      : ENTITY_OPTIONS;
+  // Sign-ins and exports have no record type: picking one of them clears the record type filter.
+  const changeKind = (next: AuditKind) =>
+    list.setParams(next === 'signins' || next === 'exports' ? { kind: next, entity: null } : { kind: next });
 
   const emptyState = list.isFiltered ? (
     <EmptyState variant="no-results" description={p.q ? `No events match "${p.q}".` : 'No events match these filters.'} onClearFilters={list.clearFilters} />
@@ -198,6 +190,10 @@ function AuditList() {
         }
       />
 
+      <div className="mb-3 overflow-x-auto">
+        <SegmentedControl aria-label="Show" size="sm" value={kind} onChange={changeKind} options={KIND_OPTIONS} />
+      </div>
+
       <ListToolbar
         search={
           <SearchInput
@@ -211,9 +207,10 @@ function AuditList() {
           <NativeSelect
             aria-label="Record type"
             className="w-44"
-            value={p.entity ?? ALL}
+            value={noRecordType ? ALL : p.entity ?? ALL}
+            disabled={noRecordType}
             onValueChange={(value) => list.setParams({ entity: value === ALL ? null : value })}
-            options={ENTITY_OPTIONS}
+            options={entityOptions}
           />
         }
         filters={

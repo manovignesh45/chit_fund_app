@@ -6,20 +6,26 @@
  * Bad parameters answer 400 with { error }; only server faults answer 500.
  *
  * ?action=list (default): paged events, newest first. Params: page, pageSize (≤100), q, from, to
- *   (YYYY-MM-DD), actor (user id | 'system' | 'database'), entity, operation, source, order.
+ *   (YYYY-MM-DD), actor (user id | 'system' | 'database'), entity, operation, source, order, kind
+ *   (changes [default: no sign-ins or exports; the baseline counts as a change] | signins | exports
+ *   | everything, 'all' accepted for everything).
  *   → { events: AuditEvent[], meta: ListMeta, summary: { historyStart: ISO | null } }
  *
  * ?action=event&txId=123: one event with every row (≤500).
  *   → { event: AuditEvent, rows: AuditRow[] (primary first), truncated: boolean }   404 if none
  *
- * ?action=record&table=Loan&recordId=57: history of one record plus its child records' rows
- *   (lib/auditList.ts RECORD_RELATIONS: Loan → repayments, schedules, recovery events and their
- *   transactions; ChitFund → members, contributions, auctions, bookings, fixed amounts and their
- *   transactions; GlobalMember → chit memberships and loans; …). Works for deleted records.
- *   → { table, recordId, events: AuditEvent[] (newest first, built from the related rows only),
- *       rows: AuditRow[] (the record's own, oldest first), childRows: AuditRow[],
- *       lastKnown: object | null, deleted: boolean, truncated: boolean }
- *   This is the API the History tabs (Phase 6) build on.
+ * ?action=record&table=Loan&recordId=57[&page=1&pageSize=10&scope=related|record]: history of one
+ *   record plus its child records' rows (lib/auditList.ts RECORD_RELATIONS: Loan → repayments,
+ *   schedules, recovery events and their transactions; ChitFund → members, contributions,
+ *   auctions, bookings, fixed amounts and their transactions; GlobalMember → chit memberships and
+ *   their contributions, loans and their repayments; …). Works for deleted records. Paged by events (list contract); scope 'record' keeps
+ *   only events that touched the record itself. The baseline SNAPSHOT rows are collapsed into one
+ *   "Baseline at go-live" event (counts only, the record's own snapshot as its primary row).
+ *   → { table, recordId, scope, events: AuditEvent[] (one page, newest first, built from the
+ *       related rows only), meta: ListMeta, summary: { historyStart, counts: { related, record } },
+ *       rows: AuditRow[] (the record's own, oldest first), childRows: AuditRow[] (non-snapshot
+ *       child rows of this page's events), lastKnown: object | null, deleted, truncated }
+ *   The History tabs (app/components/audit/RecordHistoryPanel.tsx) build on this.
  *
  * ?action=actors: people who appear in the log → { actors: [{ id, name, partner }] }
  *
@@ -43,6 +49,7 @@ import {
   getRecordHistory,
   isAuditedTable,
   parseAuditListQuery,
+  parseRecordQuery,
   AUDIT_EXPORT_MAX_EVENTS,
 } from '../../../lib/auditList';
 import {
@@ -83,7 +90,7 @@ export async function GET(request: NextRequest) {
         const rawId = searchParams.get('recordId') ?? searchParams.get('id') ?? '';
         if (!isAuditedTable(table)) return badRequest('Invalid table');
         if (!/^\d{1,9}$/.test(rawId) || Number(rawId) <= 0) return badRequest('Invalid recordId');
-        return NextResponse.json(await getRecordHistory(owner, table, Number(rawId)));
+        return NextResponse.json(await getRecordHistory(owner, table, Number(rawId), parseRecordQuery(searchParams)));
       }
       case 'actors':
         return NextResponse.json({ actors: await getAuditActors(owner) });

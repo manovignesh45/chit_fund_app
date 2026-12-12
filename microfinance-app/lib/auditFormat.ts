@@ -60,6 +60,11 @@ export interface AuditEvent {
   op: AuditOpKey;
   children: AuditChildCount[];
   refs: AuditRefs;
+  /**
+   * Record history only: the baseline entry whose primary row is the record's own SNAPSHOT row
+   * (so the sheet can show the record as it was at go-live).
+   */
+  recordSnapshot?: boolean;
 }
 
 // ───────────────────────────────────────────────────────────── entities and filters
@@ -94,6 +99,24 @@ export const AUDIT_OPERATION_LABELS: Record<AuditOpKey, string> = {
   delete: 'Deleted',
   event: 'Sign-ins, exports, other',
 };
+
+/**
+ * What the /audit list shows (`kind`): record changes (default; includes the baseline snapshot),
+ * sign-ins (auth.*), exports (export.*) or everything. The API also accepts 'all' for 'everything'.
+ */
+export const AUDIT_KINDS = ['changes', 'signins', 'exports', 'everything'] as const;
+export type AuditKind = (typeof AUDIT_KINDS)[number];
+export const AUDIT_DEFAULT_KIND: AuditKind = 'changes';
+export const AUDIT_KIND_LABELS: Record<AuditKind, string> = {
+  changes: 'Changes',
+  signins: 'Sign-ins',
+  exports: 'Exports',
+  everything: 'Everything',
+};
+
+/** Record history scope (`scope`): the record and its related child records, or the record only. */
+export const AUDIT_RECORD_SCOPES = ['related', 'record'] as const;
+export type AuditRecordScope = (typeof AUDIT_RECORD_SCOPES)[number];
 
 export const AUDIT_SOURCES = ['app', 'system', 'db'] as const;
 export const AUDIT_SOURCE_LABELS: Record<string, string> = { app: 'App', system: 'System', db: 'Database' };
@@ -702,13 +725,18 @@ function changedList(row: AuditRow): string {
  * What happened, without the actor: "deleted Repayment #812 (period 4) on Loan #57 (Ravi K) —
  * ₹2,500". The /audit list shows the actor in its own column; eventSentence() adds it.
  */
-export function describeEvent(event: Pick<AuditEvent, 'primary' | 'rowCount' | 'children' | 'refs'>): string {
+export function describeEvent(event: Pick<AuditEvent, 'primary' | 'rowCount' | 'children' | 'refs' | 'recordSnapshot'>): string {
   const row = event.primary;
   const refs = event.refs ?? {};
   const action = row.action ?? '';
   const data = rowData(row);
 
   if (row.operation === 'SNAPSHOT') {
+    if (event.recordSnapshot) {
+      const others = event.rowCount - 1;
+      const related = others > 0 ? ` and ${others.toLocaleString('en-IN')} related record${others === 1 ? '' : 's'}` : '';
+      return `Baseline at go-live: ${recordLabel(row, refs)}${related}`;
+    }
     return `Baseline snapshot at go-live: ${event.rowCount.toLocaleString('en-IN')} record${event.rowCount === 1 ? '' : 's'}`;
   }
   if (row.operation === 'EVENT') {

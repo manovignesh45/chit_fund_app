@@ -2,7 +2,9 @@
 // Audit log reading side: lib/auditFormat.ts (labels, values, primary row, headlines) as unit
 // tests, and with --integration lib/auditList.ts + GET /api/audit against a throwaway database:
 // owner scoping, grouping by txId, FK side-effect rows folded into children, the baseline snapshot
-// as one event, filters, paging by events, record history with child rows, the export (and its
+// as one event, filters (incl. kind: changes by default, sign-ins, exports, everything), paging by
+// events, record history (loan, chit fund, member with their related children; the baseline
+// collapsed to one entry; paging; scope record/related; deleted records), the export (and its
 // export.audit event) and 400s for bad parameters.
 //
 // Integration mode only targets the disposable local PostgreSQL instance (port 55439, socket
@@ -205,15 +207,32 @@ test('parseAuditListQuery: defaults, caps, whitelist errors (no database)', () =
   const { parseAuditListQuery, AuditQueryError } = require('../lib/auditList');
   const q = (s) => parseAuditListQuery(new URLSearchParams(s));
   const d = q('');
-  assert.deepEqual([d.page, d.pageSize, d.order, d.entity, d.actor], [1, 10, 'desc', null, null]);
+  assert.deepEqual([d.page, d.pageSize, d.order, d.entity, d.actor, d.kind], [1, 10, 'desc', null, null, 'changes']);
+  assert.equal(q('kind=').kind, 'changes', 'default: record changes only');
+  assert.equal(q('kind=signins').kind, 'signins');
+  assert.equal(q('kind=exports').kind, 'exports');
+  assert.equal(q('kind=everything').kind, 'everything');
+  assert.equal(q('kind=all').kind, 'everything', "'all' means everything, not the default");
   assert.equal(q('pageSize=1000').pageSize, 100);
   assert.equal(q('page=abc').page, 1, 'paging is lenient (list contract)');
   assert.equal(q('entity=all&operation=all').entity, null);
   assert.equal(q('actor=system').actor, 'system');
   assert.equal(q('actor=12').actor, 12);
-  for (const bad of ['entity=foo', 'operation=x', 'source=web', 'actor=abc', 'actor=0', 'from=2026-13-01', 'to=2026-02-30', 'from=2026-02-02&to=2026-02-01', 'sort=amount', 'order=up']) {
+  for (const bad of ['entity=foo', 'operation=x', 'source=web', 'actor=abc', 'actor=0', 'from=2026-13-01', 'to=2026-02-30', 'from=2026-02-02&to=2026-02-01', 'sort=amount', 'order=up', 'kind=foo']) {
     assert.throws(() => q(bad), AuditQueryError, bad);
   }
+});
+
+test('parseRecordQuery + describeFilters (no database)', () => {
+  const { parseRecordQuery, parseAuditListQuery, describeFilters, AuditQueryError } = require('../lib/auditList');
+  const r = (s) => parseRecordQuery(new URLSearchParams(s));
+  assert.deepEqual(r(''), { page: 1, pageSize: 10, scope: 'related' });
+  assert.deepEqual(r('page=3&pageSize=25&scope=record'), { page: 3, pageSize: 25, scope: 'record' });
+  assert.equal(r('pageSize=5000').pageSize, 100);
+  assert.equal(r('page=-2').page, 1);
+  assert.throws(() => r('scope=everything'), AuditQueryError);
+  assert.deepEqual(describeFilters(parseAuditListQuery(new URLSearchParams('entity=loan'))), { kind: 'changes', entity: 'loan' });
+  assert.deepEqual(describeFilters(parseAuditListQuery(new URLSearchParams('kind=all&order=asc'))), { kind: 'everything', order: 'asc' });
 });
 
 // ───────────────────────────────────────────────────────────── integration
@@ -253,7 +272,18 @@ if (integration) {
       data: { borrowerId: people[0].id, loanType: 'Monthly', amount: 10000, interestRate: 100, installmentAmount: 1100, duration: 10, disbursementDate: new Date(), repaymentType: 'Monthly', remainingAmount: 10000, createdById: ownerA.id, transactionId: loanTx.id },
     });
 
-    // ---- baseline: SNAPSHOT rows of owner A's people, loan and partner in ONE transaction.
+    // ---- a chit fund with 3 members and 3 contributions (each with its transaction), before go-live.
+    const fund = await prisma.chitFund.create({ data: { name: `Fund ${tag}`, totalAmount: 30000, monthlyContribution: 3000, duration: 10, membersCount: 10, startDate: new Date(), createdById: ownerA.id } });
+    const fundMembers = [];
+    for (let i = 1; i <= 3; i++) fundMembers.push(await prisma.member.create({ data: { globalMemberId: people[i].id, chitFundId: fund.id, contribution: 3000 } }));
+    const contributions = [];
+    for (const m of fundMembers) {
+      const ct = await prisma.transaction.create({ data: { type: 'CONTRIBUTION', amount: 3000, action_performer: 'x', entered_by: 'x', date: new Date(), createdById: ownerA.id } });
+      contributions.push(await prisma.contribution.create({ data: { amount: 3000, month: 1, paidDate: new Date(), memberId: m.id, chitFundId: fund.id, createdById: ownerA.id, transactionId: ct.id } }));
+    }
+
+    // ---- baseline: SNAPSHOT rows of owner A's people, loan, partner, fund, chit members,
+    // contributions and transactions in ONE transaction (as the migration does).
     const baselineCount = await prisma.$transaction(async (tx) => {
       let n = 0;
       n += await tx.$executeRaw`INSERT INTO "AuditLog" ("txId","source","action","dataOwnerId","tableName","recordId","operation","newData","changedFields")
@@ -262,9 +292,18 @@ if (integration) {
         SELECT txid_current(), 'system', 'audit.baseline', t."createdById", 'Loan', t.id, 'SNAPSHOT', to_jsonb(t), '{}' FROM "Loan" t WHERE t."createdById" = ${ownerA.id}`;
       n += await tx.$executeRaw`INSERT INTO "AuditLog" ("txId","source","action","dataOwnerId","tableName","recordId","operation","newData","changedFields")
         SELECT txid_current(), 'system', 'audit.baseline', t."createdById", 'Partner', t.id, 'SNAPSHOT', to_jsonb(t), '{}' FROM "Partner" t WHERE t."createdById" = ${ownerA.id}`;
+      n += await tx.$executeRaw`INSERT INTO "AuditLog" ("txId","source","action","dataOwnerId","tableName","recordId","operation","newData","changedFields")
+        SELECT txid_current(), 'system', 'audit.baseline', t."createdById", 'ChitFund', t.id, 'SNAPSHOT', to_jsonb(t), '{}' FROM "ChitFund" t WHERE t."createdById" = ${ownerA.id}`;
+      n += await tx.$executeRaw`INSERT INTO "AuditLog" ("txId","source","action","dataOwnerId","tableName","recordId","operation","newData","changedFields")
+        SELECT txid_current(), 'system', 'audit.baseline', c."createdById", 'Member', t.id, 'SNAPSHOT', to_jsonb(t), '{}' FROM "Member" t JOIN "ChitFund" c ON c.id = t."chitFundId" WHERE c."createdById" = ${ownerA.id}`;
+      n += await tx.$executeRaw`INSERT INTO "AuditLog" ("txId","source","action","dataOwnerId","tableName","recordId","operation","newData","changedFields")
+        SELECT txid_current(), 'system', 'audit.baseline', t."createdById", 'Contribution', t.id, 'SNAPSHOT', to_jsonb(t), '{}' FROM "Contribution" t WHERE t."createdById" = ${ownerA.id}`;
+      n += await tx.$executeRaw`INSERT INTO "AuditLog" ("txId","source","action","dataOwnerId","tableName","recordId","operation","newData","changedFields")
+        SELECT txid_current(), 'system', 'audit.baseline', t."createdById", 'Transaction', t.id, 'SNAPSHOT', to_jsonb(t), '{}' FROM "Transaction" t WHERE t."createdById" = ${ownerA.id}`;
       return n;
     });
-    assert.equal(baselineCount, 6);
+    // 4 people + 1 loan + 1 partner + 1 fund + 3 chit members + 3 contributions + 4 transactions.
+    assert.equal(baselineCount, 17);
 
     const asPat = { actorUserId: patA.id, actorName: patA.name, actorPartnerId: partnerA.id, dataOwnerId: ownerA.id };
     const asOwnerA = { actorUserId: ownerA.id, actorName: ownerA.name, dataOwnerId: ownerA.id };
@@ -291,6 +330,20 @@ if (integration) {
     await withAudit(ctx({ action: 'member.update', requestId: sharedRequest, ...asOwnerA }), (tx) => tx.globalMember.update({ where: { id: people[2].id }, data: { notes: 'two' } }));
     // ---- a psql-style write without context: source 'db'.
     await prisma.globalMember.update({ where: { id: people[3].id }, data: { address: 'Direct street' } });
+    // ---- chit fund changes after go-live: fund edit, contribution edit (partner), contribution
+    // delete with a reason (owner), a member added; and an export event.
+    await withAudit(ctx({ action: 'chitfund.update', ...asOwnerA }), (tx) => tx.chitFund.update({ where: { id: fund.id }, data: { description: `Edited ${tag}` } }));
+    await withAudit(ctx({ action: 'contribution.update', ...asPat }), async (tx) => {
+      await tx.contribution.update({ where: { id: contributions[0].id }, data: { amount: 3500 } });
+      await tx.transaction.update({ where: { id: contributions[0].transactionId }, data: { amount: 3500 } });
+    });
+    await withAudit(ctx({ action: 'contribution.delete', reason: `wrong member ${tag}`, ...asOwnerA }), async (tx) => {
+      await tx.contribution.delete({ where: { id: contributions[1].id } });
+      await tx.transaction.delete({ where: { id: contributions[1].transactionId } });
+    });
+    const addedMember = await withAudit(ctx({ action: 'chitfund.member.add', ...asOwnerA }), (tx) =>
+      tx.member.create({ data: { globalMemberId: people[0].id, chitFundId: fund.id, contribution: 3000 } }));
+    await recordEvent(ctx({ action: 'export.loans', ...asOwnerA }), 'export.loans', { count: 3 });
     // ---- sign-in event (partner).
     await recordEvent(ctx({ action: 'auth.partner-login', ...asPat }), 'auth.partner-login', { email: patA.email, role: 'partner' });
     // ---- owner B: never visible to A.
@@ -311,8 +364,8 @@ if (integration) {
     await t.test('list: one row per txId, pages count events, primary row agrees with pickPrimaryRow', async () => {
       const seen = [];
       let total = null;
-      for (let page = 1; page <= 10; page++) {
-        const { status, body } = await json(await get(`/api/audit?pageSize=3&page=${page}`, tokenA));
+      for (let page = 1; page <= 30; page++) {
+        const { status, body } = await json(await get(`/api/audit?kind=everything&pageSize=3&page=${page}`, tokenA));
         assert.equal(status, 200);
         total = body.meta.totalCount;
         assert.ok(body.events.length <= 3);
@@ -325,6 +378,24 @@ if (integration) {
       assert.deepEqual(seen.map((e) => e.primary.id), expected.map((e) => e.primary.id), 'SQL primary row = JS primary row');
       assert.deepEqual(seen.map((e) => e.rowCount), expected.map((e) => e.rowCount));
       for (const e of seen) assert.ok(!bTx.has(e.txId), 'no event of owner B');
+    });
+
+    await t.test('kind: record changes by default (baseline included), sign-ins, exports, everything', async () => {
+      const isAuth = (e) => (e.primary.action ?? '').startsWith('auth.');
+      const isExport = (e) => (e.primary.action ?? '').startsWith('export.');
+      const body = async (qs) => (await json(await get(`/api/audit?pageSize=100${qs}`, tokenA))).body;
+      const def = await body('');
+      assert.equal(def.meta.totalCount, expected.filter((e) => !isAuth(e) && !isExport(e)).length);
+      assert.ok(def.events.length > 0 && def.events.every((e) => !isAuth(e) && !isExport(e)), 'no sign-ins or exports by default');
+      assert.ok(def.events.some((e) => e.primary.operation === 'SNAPSHOT'), 'the baseline counts as a change');
+      assert.equal((await body('&kind=changes')).meta.totalCount, def.meta.totalCount);
+      assert.deepEqual((await body('&kind=signins')).events.map((e) => e.primary.action), ['auth.partner-login']);
+      assert.deepEqual((await body('&kind=exports')).events.map((e) => e.primary.action), ['export.loans']);
+      assert.equal((await body('&kind=everything')).meta.totalCount, expected.length);
+      assert.equal((await body('&kind=all')).meta.totalCount, expected.length, "'all' = everything");
+      assert.deepEqual((await body('&kind=everything&entity=auth')).events.map((e) => e.primary.action), ['auth.partner-login']);
+      assert.equal((await body('&entity=auth')).meta.totalCount, 0, 'sign-ins are not changes');
+      assert.equal((await body(`&kind=signins&actor=${patA.id}`)).meta.totalCount, 1);
     });
 
     await t.test('grouping: repayment delete headlined by the Repayment DELETE; FK side effect folded', async () => {
@@ -375,15 +446,15 @@ if (integration) {
       const deletes = await count('operation=delete');
       assert.ok(deletes.events.every((e) => e.op === 'delete'));
       assert.ok(deletes.events.some((e) => e.primary.action === 'repayment.delete'));
-      const byPat = await count(`actor=${patA.id}`);
-      assert.deepEqual(byPat.events.map((e) => e.primary.action).sort(), ['auth.partner-login', 'repayment.create', 'repayment.delete']);
+      const byPat = await count(`kind=everything&actor=${patA.id}`);
+      assert.deepEqual(byPat.events.map((e) => e.primary.action).sort(), ['auth.partner-login', 'contribution.update', 'repayment.create', 'repayment.delete']);
       const db = await count('actor=database');
       assert.ok(db.events.length >= 1 && db.events.every((e) => e.primary.source === 'db'));
       assert.ok(db.events.some((e) => e.primary.recordId === people[3].id && e.primary.operation === 'UPDATE'));
       assert.equal((await count('source=db')).meta.totalCount, db.meta.totalCount);
       const sys = await count('actor=system');
       assert.ok(sys.events.every((e) => e.primary.source === 'system'));
-      const auth = await count('entity=auth');
+      const auth = await count('kind=signins');
       assert.deepEqual(auth.events.map((e) => e.primary.action), ['auth.partner-login']);
       const byId = await count(`q=%23${repayment.id}`);
       assert.ok(byId.events.some((e) => e.primary.action === 'repayment.create'));
@@ -392,9 +463,9 @@ if (integration) {
       assert.ok(byName.events.length >= 1);
       const today = localDay(new Date());
       const tomorrow = localDay(new Date(Date.now() + 86_400_000));
-      assert.equal((await count(`from=${today}&to=${today}`)).meta.totalCount, expected.length);
-      assert.equal((await count(`from=${tomorrow}`)).meta.totalCount, 0);
-      const asc = await count('order=asc');
+      assert.equal((await count(`kind=everything&from=${today}&to=${today}`)).meta.totalCount, expected.length);
+      assert.equal((await count(`kind=everything&from=${tomorrow}`)).meta.totalCount, 0);
+      const asc = await count('kind=everything&order=asc');
       assert.deepEqual(asc.events.map((e) => e.txId), [...expected].reverse().map((e) => e.txId), 'oldest first');
       const combined = await count(`entity=member&operation=edit&actor=${ownerA.id}`);
       assert.equal(combined.meta.totalCount, 3, 'three member.update events by owner A');
@@ -405,7 +476,7 @@ if (integration) {
       const p = await json(await get('/api/audit?pageSize=100', tokenPat));
       assert.equal(p.status, 200);
       assert.deepEqual(p.body.events.map((e) => e.txId), a.body.events.map((e) => e.txId));
-      const b = await json(await get('/api/audit?pageSize=100', tokenB));
+      const b = await json(await get('/api/audit?kind=everything&pageSize=100', tokenB));
       assert.ok(b.body.events.length >= 2);
       for (const e of b.body.events) assert.ok(bTx.has(e.txId), 'B sees only B');
       // A cannot open B's event or record.
@@ -440,6 +511,99 @@ if (integration) {
       assert.ok(personHistory.childRows.some((r) => r.tableName === 'Loan' && r.recordId === loan.id), 'loans by borrowerId');
     });
 
+    await t.test('record history: baseline collapsed to one entry, paging by events, scope, related children', async () => {
+      const rec = async (qs, token = tokenA) => {
+        const res = await json(await get(`/api/audit?action=record&${qs}`, token));
+        assert.equal(res.status, 200, qs);
+        return res.body;
+      };
+      const foreignSnapshots = (h) =>
+        [...h.rows, ...h.childRows, ...h.events.map((e) => e.primary)].filter((r) => r.operation === 'SNAPSHOT' && !(r.tableName === h.table && r.recordId === h.recordId));
+
+      // ---- chit fund: members, contributions (one deleted) and their transactions.
+      const fundAll = await rec(`table=ChitFund&recordId=${fund.id}&pageSize=100`);
+      const bases = fundAll.events.filter((e) => e.primary.operation === 'SNAPSHOT');
+      assert.equal(bases.length, 1, 'one baseline entry');
+      const base = bases[0];
+      assert.equal(base.recordSnapshot, true);
+      assert.deepEqual([base.primary.tableName, base.primary.recordId, base.primary.newData.name], ['ChitFund', fund.id, fund.name], "the fund's own snapshot, with its data");
+      assert.equal(base.rowCount, 10, 'fund + 3 chit members + 3 contributions + 3 transactions');
+      assert.deepEqual(Object.fromEntries(base.children.map((c) => [c.tableName, c.count])), { Member: 3, Contribution: 3, Transaction: 3 });
+      assert.equal(fmt.describeEvent(base), `Baseline at go-live: Chit fund #${fund.id} (Fund ${tag}) and 9 related records`);
+      assert.deepEqual(foreignSnapshots(fundAll), [], 'no snapshot rows of children in the payload');
+      assert.deepEqual(fundAll.events.slice(0, 4).map((e) => e.primary.action), ['chitfund.member.add', 'contribution.delete', 'contribution.update', 'chitfund.update'], 'newest first');
+      // 10 fixture writes before go-live (fund, 3 members, 3 transactions, 3 contributions) + baseline + 4 changes.
+      assert.equal(fundAll.meta.totalCount, 15);
+      assert.deepEqual(fundAll.summary.counts, { related: 15, record: 3 });
+      assert.ok(fundAll.summary.historyStart, 'history start');
+      const del = fundAll.events.find((e) => e.primary.action === 'contribution.delete');
+      assert.deepEqual([del.primary.tableName, del.primary.operation, del.primary.recordId, del.primary.reason], ['Contribution', 'DELETE', contributions[1].id, `wrong member ${tag}`]);
+      assert.ok(fundAll.childRows.some((r) => r.tableName === 'Transaction' && r.recordId === contributions[1].transactionId && r.operation === 'DELETE'), "the deleted contribution's transaction");
+      assert.ok(fundAll.childRows.some((r) => r.tableName === 'Member' && r.recordId === addedMember.id && r.operation === 'INSERT'), 'member added');
+
+      // scope=record: only events that touched the fund row itself.
+      const fundOwn = await rec(`table=ChitFund&recordId=${fund.id}&pageSize=100&scope=record`);
+      assert.equal(fundOwn.scope, 'record');
+      assert.deepEqual(fundOwn.events.map((e) => [e.primary.tableName, e.primary.operation]), [['ChitFund', 'UPDATE'], ['ChitFund', 'SNAPSHOT'], ['ChitFund', 'INSERT']]);
+      assert.equal(fundOwn.meta.totalCount, 3);
+
+      // paging by events: pages of 4 cover the same events in the same order, without overlap.
+      const paged = [];
+      for (let page = 1; page <= 5; page++) {
+        const body = await rec(`table=ChitFund&recordId=${fund.id}&pageSize=4&page=${page}`);
+        assert.equal(body.meta.totalCount, 15);
+        assert.equal(body.meta.totalPages, 4);
+        assert.ok(body.events.length <= 4);
+        paged.push(...body.events);
+        assert.equal(body.meta.hasNext, page < 4);
+        if (!body.meta.hasNext) break;
+      }
+      assert.deepEqual(paged.map((e) => e.txId), fundAll.events.map((e) => e.txId));
+      assert.deepEqual((await rec(`table=ChitFund&recordId=${fund.id}&pageSize=4&page=9`)).events, [], 'past the end: empty page');
+      const firstPage = await rec(`table=ChitFund&recordId=${fund.id}&pageSize=4`);
+      const pageTx = new Set(firstPage.events.map((e) => e.txId));
+      assert.ok(firstPage.childRows.every((r) => pageTx.has(r.txId)), "childRows only for the page's events");
+
+      // ---- a deleted contribution: still readable, its baseline and its delete.
+      const gone = await rec(`table=Contribution&recordId=${contributions[1].id}&pageSize=100`);
+      assert.equal(gone.deleted, true);
+      assert.equal(gone.lastKnown.amount, 3000);
+      assert.equal(gone.events[0].primary.reason, `wrong member ${tag}`);
+      assert.equal(gone.events.filter((e) => e.recordSnapshot).length, 1);
+
+      // ---- loan: repayments and transactions; baseline = loan + its transaction.
+      const loanAll = await rec(`table=Loan&recordId=${loan.id}&pageSize=100`);
+      assert.deepEqual(loanAll.summary.counts, { related: 5, record: 4 }, 'loan insert, its transaction insert, baseline, repayment create + delete');
+      const loanBase = loanAll.events.find((e) => e.primary.operation === 'SNAPSHOT');
+      assert.equal(loanBase.recordSnapshot, true);
+      assert.equal(loanBase.rowCount, 2);
+      assert.deepEqual(foreignSnapshots(loanAll), []);
+      assert.deepEqual(loanAll.events.slice(0, 2).map((e) => e.primary.action), ['repayment.delete', 'repayment.create']);
+      const loanOwn = await rec(`table=Loan&recordId=${loan.id}&pageSize=100&scope=record`);
+      assert.ok(loanOwn.events.some((e) => e.primary.action === 'repayment.delete'), 'repayment delete edited the loan row too');
+      assert.ok(!loanOwn.events.some((e) => e.primary.tableName === 'Transaction' && e.primary.recordId === loanTx.id), "the loan's own transaction is related, not the record");
+
+      // ---- member: chit memberships and loans.
+      const personAll = await rec(`table=GlobalMember&recordId=${people[0].id}&pageSize=100`);
+      const personActions = personAll.events.map((e) => e.primary.action);
+      assert.ok(personActions.includes('chitfund.member.add') && personActions.includes('repayment.create') && personActions.includes('repayment.delete'));
+      assert.deepEqual(personAll.summary.counts, { related: 6, record: 2 }, 'person insert, loan insert, baseline, repayment create + delete, membership');
+      const personDelete = personAll.events.find((e) => e.primary.action === 'repayment.delete');
+      assert.deepEqual([personDelete.primary.tableName, personDelete.primary.operation, personDelete.primary.reason], ['Repayment', 'DELETE', `duplicate ${tag}`], "a member's repayment headlines its event");
+      const personBase = personAll.events.find((e) => e.primary.operation === 'SNAPSHOT');
+      assert.deepEqual([personBase.recordSnapshot, personBase.rowCount, personBase.primary.tableName], [true, 2, 'GlobalMember']);
+      const chitPerson = await rec(`table=GlobalMember&recordId=${people[1].id}&pageSize=100`);
+      const contribEdit = chitPerson.events.find((e) => e.primary.action === 'contribution.update');
+      assert.deepEqual([contribEdit.primary.tableName, contribEdit.primary.recordId], ['Contribution', contributions[0].id], "a member's contribution (through the chit membership)");
+      assert.equal(chitPerson.events.filter((e) => e.primary.operation === 'SNAPSHOT').length, 1);
+      const personOwn = await rec(`table=GlobalMember&recordId=${people[0].id}&pageSize=100&scope=record`);
+      assert.deepEqual(personOwn.events.map((e) => e.primary.operation), ['SNAPSHOT', 'INSERT']);
+
+      // ---- owner scoping: owner B sees nothing of A's fund.
+      const asB = await rec(`table=ChitFund&recordId=${fund.id}`, tokenB);
+      assert.deepEqual([asB.events.length, asB.meta.totalCount, asB.rows.length, asB.summary.counts.related], [0, 0, 0, 0]);
+    });
+
     await t.test('export: xlsx with the same filters, and an export.audit event', async () => {
       const before = (await prisma.auditLog.aggregate({ _max: { id: true } }))._max.id;
       const res = await get('/api/audit?action=export&entity=repayment&page=3&pageSize=1', tokenPat);
@@ -458,13 +622,22 @@ if (integration) {
       assert.equal(logged[0].actorUserId, patA.id);
       assert.equal(logged[0].dataOwnerId, ownerA.id);
       assert.equal(logged[0].newData.count, 2);
-      assert.deepEqual(logged[0].newData.filters, { entity: 'repayment' });
+      assert.deepEqual(logged[0].newData.filters, { kind: 'changes', entity: 'repayment' });
+
+      // The export honours kind like any other filter.
+      const signins = await get('/api/audit?action=export&kind=signins', tokenA);
+      assert.equal(signins.status, 200);
+      const wb2 = XLSX.read(Buffer.from(await signins.arrayBuffer()), { type: 'buffer' });
+      const rows2 = XLSX.utils.sheet_to_json(wb2.Sheets['Audit log']);
+      assert.deepEqual(rows2.map((r) => r.Action), ['auth.partner-login']);
+      const about = XLSX.utils.sheet_to_json(wb2.Sheets.About);
+      assert.ok(about.some((r) => r.Item === 'Filter: kind' && r.Value === 'signins'));
     });
 
     await t.test('bad parameters → 400, no token → 401', async () => {
       for (const qs of ['action=nope', 'entity=foo', 'operation=x', 'source=web', 'actor=abc', 'from=2026-13-01', 'to=2026-02-30', 'order=up', 'sort=amount',
         'action=event', 'action=event&txId=abc', 'action=event&txId=1;drop', 'action=record&table=Foo&recordId=1', 'action=record&table=Loan&recordId=0',
-        'action=record&table=Loan&recordId=abc', 'action=export&entity=foo']) {
+        'action=record&table=Loan&recordId=abc', 'action=record&table=Loan&recordId=1&scope=foo', 'kind=foo', 'action=export&kind=nope', 'action=export&entity=foo']) {
         const res = await get(`/api/audit?${qs}`, tokenA);
         assert.equal(res.status, 400, qs);
         assert.ok((await res.json()).error, qs);

@@ -7,7 +7,9 @@
  * row), the other rows of the same transaction (cascades and link clean-ups, collapsed) and the
  * technical details. All rows come from GET /api/audit?action=event&txId=… when it opens.
  *
- * Loaded with next/dynamic by app/audit/page.tsx, so it stays out of the list's first paint.
+ * Loaded with next/dynamic by app/audit/page.tsx and RecordHistoryPanel, so it stays out of the
+ * first paint. A record history's baseline entry (recordSnapshot) also shows the record as it was
+ * at go-live; the snapshot's counts come from the event itself (no request).
  */
 import * as React from 'react';
 import Link from 'next/link';
@@ -185,7 +187,15 @@ export default function AuditEventSheet({ event, onClose, returnFocusRef }: Prop
           ) : null}
 
           {isSnapshot ? (
-            <SnapshotSummary event={ev} />
+            <>
+              {ev.recordSnapshot ? (
+                <div>
+                  <SectionTitle>{`${recordLabel(row, refs)} at go-live`}</SectionTitle>
+                  <RowChange row={row} refs={refs} />
+                </div>
+              ) : null}
+              <SnapshotSummary event={ev} />
+            </>
           ) : row.operation === 'EVENT' ? (
             <EventDetails row={row} />
           ) : (

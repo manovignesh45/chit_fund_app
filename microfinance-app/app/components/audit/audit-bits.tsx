@@ -1,12 +1,24 @@
 /**
- * Small display pieces shared by the /audit page, its event sheet and (later) the History tabs:
- * actor name + role badge, operation badge, field diff table and full-record list.
- * Text and values come from lib/auditFormat.ts.
+ * Small display pieces shared by the /audit page, its event sheet and the History tabs
+ * (RecordHistoryPanel): actor name + role badge, operation badge, event time and headline, field
+ * diff table and full-record list. Text and values come from lib/auditFormat.ts.
  */
 import * as React from 'react';
 import { cn } from '@/lib/utils';
 import { STATUS_CLASSES, type StatusTone, type StatusVariant } from '@/components/kit/status';
-import { actorDisplay, diffRow, operationLabel, recordFields, type AuditRefs, type AuditRow } from '@/lib/auditFormat';
+import { formatDate } from '@/lib/format';
+import {
+  actorDisplay,
+  capitalize,
+  childrenSummary,
+  describeEvent,
+  diffRow,
+  operationLabel,
+  recordFields,
+  type AuditEvent,
+  type AuditRefs,
+  type AuditRow,
+} from '@/lib/auditFormat';
 
 const PILL = 'inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-full border px-1.5 text-[11px] font-medium leading-none';
 
@@ -115,4 +127,31 @@ export function RecordFields({ row, refs, className }: { row: AuditRow; refs: Au
 export function RowChange({ row, refs }: { row: AuditRow; refs: AuditRefs }) {
   if (row.operation === 'UPDATE') return <DiffTable row={row} refs={refs} />;
   return <RecordFields row={row} refs={refs} />;
+}
+
+export function EventTime({ value, className }: { value: string; className?: string }) {
+  return (
+    <time dateTime={value} className={cn('whitespace-nowrap tabular-nums', className)}>
+      {formatDate(value, { withTime: true })}
+    </time>
+  );
+}
+
+/** Headline, cascaded rows and reason for one event. */
+export function EventSummary({ event, compact = false }: { event: AuditEvent; compact?: boolean }) {
+  const extra = event.primary.operation === 'SNAPSHOT' ? '' : childrenSummary(event.children);
+  return (
+    <div className="min-w-0 space-y-0.5">
+      <p className="break-words text-sm text-foreground">
+        {compact ? null : <OperationDot operation={event.primary.operation} />}
+        {capitalize(describeEvent(event))}
+      </p>
+      {extra ? <p className="text-xs text-muted-foreground">Also: {extra}</p> : null}
+      {event.primary.reason ? (
+        <p className="break-words text-xs text-muted-foreground">
+          <span className="font-medium text-foreground">Reason:</span> {event.primary.reason}
+        </p>
+      ) : null}
+    </div>
+  );
 }

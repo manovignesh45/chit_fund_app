@@ -6,7 +6,8 @@
  * Requests on view: the fund (often preloaded from the list row) and its auctions (all of
  * them in one page; the overview needs the winners to know whether anyone is still
  * eligible). The Contributions tab loads the contributions endpoint (complete status lists,
- * a 1-row page) when it is first opened. The fund's financial figures come from the
+ * a 1-row page) when it is first opened, and the History tab (audit log of the fund and its
+ * members, contributions and auctions) when it is. The fund's financial figures come from the
  * server's `derivedFields`.
  */
 import * as React from 'react';
@@ -28,6 +29,7 @@ import {
   type ChitFundDetail,
 } from '@/lib/query/chit-funds';
 import SwipeableTabs from '@/app/components/SwipeableTabs';
+import { RecordHistoryPanel, RecordHistorySkeleton } from '@/app/components/audit/RecordHistoryPanel';
 import { FundContributionsPanel } from '@/app/components/chit-funds/FundContributionsPanel';
 import { expectedEndDate } from '@/app/components/chit-funds/ChitFundForm';
 import { Button } from '@/components/ui/button';
@@ -48,7 +50,7 @@ import { StatusBadge } from '@/components/kit/status-badge';
 import { UrlTabs, useUrlTabs } from '@/components/kit/url-tabs';
 import { cn } from '@/lib/utils';
 
-const TABS = ['overview', 'contributions', 'auctions'] as const;
+const TABS = ['overview', 'contributions', 'auctions', 'history'] as const;
 type Tab = (typeof TABS)[number];
 type Figure = 'profit' | 'inflow' | 'outflow' | 'outside' | 'netCash' | 'owe' | 'held' | 'pending';
 
@@ -366,6 +368,7 @@ function ChitFundDetailView() {
           { value: 'overview', label: 'Overview' },
           { value: 'contributions', label: 'Contributions' },
           { value: 'auctions', label: 'Auctions', count: fund._count?.auctions },
+          { value: 'history', label: 'History' },
         ]}
       />
 
@@ -453,6 +456,14 @@ function ChitFundDetailView() {
               emptyState={<EmptyState compact title="No auctions conducted yet." />}
             />
           </SectionCard>
+        )}
+        {panel(
+          'history',
+          visited.has('history') ? (
+            <RecordHistoryPanel table="ChitFund" recordId={fund.id} noun="chit fund" related="members, contributions, auctions, bookings, fixed amounts and their transactions" />
+          ) : (
+            <RecordHistorySkeleton />
+          )
         )}
       </SwipeableTabs>
     </div>

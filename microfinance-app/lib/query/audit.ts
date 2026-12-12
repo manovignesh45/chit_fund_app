@@ -4,18 +4,20 @@
  *   const query = useListQuery<AuditEvent>(AUDIT, list, { itemsKey: 'events' });
  *   const { data } = useAuditEvent(txId);                 // one event, every row
  *   const { data } = useAuditActors();                    // actor filter options
- *   const { data } = useAuditRecordHistory('Loan', 57);   // a record + its child rows
+ *   const { data } = useAuditRecordHistory('Loan', 57, { page: 1, pageSize: 25, scope: 'related' });
  *
  * Keys: ['audit', 'list', null, params]   → `/audit?action=list&…`
  *       ['audit', 'event', txId]          → `/audit?action=event&txId=…`
  *       ['audit', 'actors', null]         → `/audit?action=actors`
- *       ['audit', 'record', id, {table}]  → `/audit?action=record&table=…&recordId=…`
+ *       ['audit', 'record', id, {table, page, pageSize, scope}]
+ *                                         → `/audit?action=record&table=…&recordId=…&page=…`
  * The log only grows and the page revalidates on mount, so no write invalidates it.
  * Server: app/api/audit/route.ts (response shapes documented there).
  */
 import useSWR, { type SWRConfiguration } from 'swr';
 import { queryKeys, registerEndpoint } from './keys';
-import type { AuditEvent, AuditRow } from '../auditFormat';
+import type { AuditEvent, AuditRecordScope, AuditRow } from '../auditFormat';
+import type { ListMeta } from '../list/types';
 
 export const AUDIT = 'audit';
 
@@ -42,7 +44,11 @@ export interface AuditActor {
 export interface AuditRecordHistoryResponse {
   table: string;
   recordId: number;
+  scope: AuditRecordScope;
+  /** One page of events, newest first; the baseline is one collapsed event. */
   events: AuditEvent[];
+  meta: ListMeta;
+  summary: { historyStart: string | null; counts: Record<AuditRecordScope, number> };
   rows: AuditRow[];
   childRows: AuditRow[];
   lastKnown: Record<string, unknown> | null;
@@ -63,9 +69,22 @@ export function useAuditActors(config?: SWRConfiguration<{ actors: AuditActor[] 
   return useSWR<{ actors: AuditActor[] }>(queryKeys.action(AUDIT, 'actors', null), config);
 }
 
-export function useAuditRecordHistory(table: string | null, recordId: number | null, config?: SWRConfiguration<AuditRecordHistoryResponse>) {
+export interface AuditRecordHistoryParams {
+  page?: number;
+  pageSize?: number;
+  scope?: AuditRecordScope;
+}
+
+/** One page of a record's history (History tabs). Pass table null to skip the request. */
+export function useAuditRecordHistory(
+  table: string | null,
+  recordId: number | null,
+  params: AuditRecordHistoryParams = {},
+  config?: SWRConfiguration<AuditRecordHistoryResponse>
+) {
+  const { page = 1, pageSize = 10, scope = 'related' } = params;
   return useSWR<AuditRecordHistoryResponse>(
-    table && recordId ? queryKeys.action(AUDIT, 'record', recordId, { table }) : null,
+    table && recordId ? queryKeys.action(AUDIT, 'record', recordId, { table, page, pageSize, scope }) : null,
     config
   );
 }
