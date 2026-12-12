@@ -42,6 +42,15 @@ async function getTokenPayload(request?: NextRequest): Promise<DecodedToken | nu
 }
 
 /**
+ * The verified auth token payload, or null without a valid token. For callers that need
+ * several identities at once (lib/audit/context.ts): decodes the token once instead of once
+ * per getCurrentUserId / getActorUserId / getLinkedPartnerId call.
+ */
+export async function getAuthPayload(request?: NextRequest): Promise<DecodedToken | null> {
+  return getTokenPayload(request);
+}
+
+/**
  * Returns the business data owner ID (used for all existing data queries).
  * For partner accounts this is the primary admin; for primary admins it is themselves.
  */
