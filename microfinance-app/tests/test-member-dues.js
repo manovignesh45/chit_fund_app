@@ -208,6 +208,25 @@ const fakeDb = {
   assert.equal(keys({ q: "GOLD" }), "b");
   assert.equal(keys({ q: "8000" }), "c");
 
+  // Pending now = overdue + due today; amounts due later stay apart (Dues Tracker / member Pending dues cards).
+  const asOf = new Date(2026, 11, 13, 10);
+  const per = (day, outstanding) => {
+    const d = new Date(2026, 11, day);
+    return { period: day, dueDate: d.toISOString(), expected: outstanding, paid: 0, outstanding,
+      daysOverdue: tracker.daysOverdue(d, asOf), status: tracker.dueStatus(d, asOf) };
+  };
+  const split = tracker.summarizePeriods([per(1, 1000), per(13, 500), per(20, 700), per(27, 300)]);
+  assert.equal(split.totalOutstanding, 2500);
+  assert.equal(split.overdueAmount, 1000);
+  assert.equal(split.dueNowAmount, 1500, "pending now: overdue + due today");
+  assert.equal(split.notYetDueAmount, 1000, "not yet due: after today");
+  assert.equal(split.notYetDuePeriods, 2);
+  assert.equal(split.nextDueDate, new Date(2026, 11, 20).toISOString());
+  assert.equal(split.upcomingAmount, 1500, "upcoming filter keeps due-today + later");
+  const onlyLater = tracker.summarizePeriods([per(20, 700)]);
+  assert.equal(onlyLater.dueNowAmount, 0);
+  assert.equal(onlyLater.notYetDueAmount, 700);
+
   console.log("PASS: member search, per-member dues and payment history, shared dues builder.");
 })().catch((e) => {
   console.error(e);

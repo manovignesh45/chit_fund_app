@@ -50,6 +50,12 @@ export interface DueAccount {
   totalOutstanding: number;
   overdueAmount: number;
   upcomingAmount: number;
+  /** Pending now: overdue plus due today. */
+  dueNowAmount: number;
+  /** Due after today (within the horizon): shown apart, not as pending. */
+  notYetDueAmount: number;
+  notYetDuePeriods: number;
+  nextDueDate: string | null;
   overduePeriods: number;
   oldestDueDate: string | null;
   maxDaysOverdue: number;

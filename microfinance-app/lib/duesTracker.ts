@@ -177,7 +177,14 @@ export function computeChitMemberDuePeriods(
 export interface DueAccountSummary {
   totalOutstanding: number;
   overdueAmount: number;
+  /** Everything not overdue: due today plus not yet due (the Dues Tracker's "upcoming" filter). */
   upcomingAmount: number;
+  /** Pending now: overdue plus due today. What the member owes as of today. */
+  dueNowAmount: number;
+  /** Due after today, within the requested range: not pending yet. */
+  notYetDueAmount: number;
+  notYetDuePeriods: number;
+  nextDueDate: string | null;
   overduePeriods: number;
   oldestDueDate: string | null;
   maxDaysOverdue: number;
@@ -186,6 +193,9 @@ export interface DueAccountSummary {
 export function summarizePeriods(periods: DuePeriod[]): DueAccountSummary {
   let totalOutstanding = 0;
   let overdueAmount = 0;
+  let notYetDueAmount = 0;
+  let notYetDuePeriods = 0;
+  let nextDue: string | null = null;
   let overduePeriods = 0;
   let maxDays = 0;
   let oldest: string | null = null;
@@ -195,6 +205,10 @@ export function summarizePeriods(periods: DuePeriod[]): DueAccountSummary {
       overdueAmount += p.outstanding;
       overduePeriods++;
       maxDays = Math.max(maxDays, p.daysOverdue);
+    } else if (p.status === 'upcoming') {
+      notYetDueAmount += p.outstanding;
+      notYetDuePeriods++;
+      if (!nextDue || p.dueDate < nextDue) nextDue = p.dueDate;
     }
     if (!oldest || p.dueDate < oldest) oldest = p.dueDate;
   }
@@ -202,6 +216,10 @@ export function summarizePeriods(periods: DuePeriod[]): DueAccountSummary {
     totalOutstanding: round2(totalOutstanding),
     overdueAmount: round2(overdueAmount),
     upcomingAmount: round2(totalOutstanding - overdueAmount),
+    dueNowAmount: round2(totalOutstanding - notYetDueAmount),
+    notYetDueAmount: round2(notYetDueAmount),
+    notYetDuePeriods,
+    nextDueDate: nextDue,
     overduePeriods,
     oldestDueDate: oldest,
     maxDaysOverdue: maxDays,

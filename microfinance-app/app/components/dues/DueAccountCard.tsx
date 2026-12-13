@@ -74,10 +74,21 @@ export function whatsappLink(account: DueAccount) {
     `Hello ${account.memberName},`,
     `This is a reminder for your ${account.kind === 'loan' ? 'loan' : 'chit fund'} payment — ${account.entityName}.`,
     ...lines,
-    `Total due: ${fmt(account.totalOutstanding)}`,
+    ...(account.dueNowAmount > 0 ? [`Pending now: ${fmt(account.dueNowAmount)}`] : []),
+    ...(account.notYetDueAmount > 0 ? [`Coming up: ${fmt(account.notYetDueAmount)}`] : []),
     'Thank you.',
   ].join('\n');
   return `https://wa.me/${phone}?text=${encodeURIComponent(text)}`;
+}
+
+/** "2 overdue · 1 due today · 1 upcoming": the pending periods apart from the ones not yet due. */
+function periodCounts(a: DueAccount): string {
+  const dueToday = a.periods.filter((p) => p.status === 'due-today').length;
+  return [
+    a.overduePeriods > 0 ? `${a.overduePeriods} overdue` : '',
+    dueToday > 0 ? `${dueToday} due today` : '',
+    a.notYetDuePeriods > 0 ? `${a.notYetDuePeriods} upcoming` : '',
+  ].filter(Boolean).join(' · ');
 }
 
 function periodStatus(p: DuePeriod) {
@@ -121,10 +132,10 @@ export default function DueAccountCard({ account: a, showMember = true, defaultO
             <OverdueBadge account={a} />
             <ChevronDown aria-hidden="true" className={cn('h-4 w-4 text-muted-foreground transition-transform', isOpen && 'rotate-180')} />
           </div>
-          <p className="mt-0.5 truncate text-sm text-muted-foreground">
+          <p className="mt-0.5 text-sm text-muted-foreground sm:truncate">
             {showMember ? `${a.entityName} · ` : ''}
-            {a.periods.length} {a.periods.length === 1 ? 'payment' : 'payments'} pending
-            {a.oldestDueDate ? (
+            {periodCounts(a)}
+            {a.overduePeriods > 0 && a.oldestDueDate ? (
               <>
                 {' · since '}
                 <DateText value={a.oldestDueDate} />
@@ -133,16 +144,37 @@ export default function DueAccountCard({ account: a, showMember = true, defaultO
           </p>
         </button>
         <div className="flex items-center justify-between gap-3 sm:justify-end">
-          <div className="text-right">
-            <p className="text-lg font-semibold">
-              <Money value={a.totalOutstanding} tone="plain" />
-            </p>
-            {a.overdueAmount > 0 && a.overdueAmount !== a.totalOutstanding ? (
-              <p className="text-xs text-destructive-text">
-                <Money value={a.overdueAmount} tone="overdue" /> overdue
+          {/* Lead with what is pending now (overdue + due today); amounts not yet due stay apart. */}
+          {a.dueNowAmount > 0 ? (
+            <div className="text-right">
+              <p className="text-lg font-semibold">
+                <Money value={a.dueNowAmount} tone="plain" />
               </p>
-            ) : null}
-          </div>
+              <p className="whitespace-nowrap text-xs text-muted-foreground">
+                {a.overdueAmount > 0 && a.overdueAmount !== a.dueNowAmount ? (
+                  <span className="text-destructive-text">
+                    <Money value={a.overdueAmount} tone="overdue" /> overdue
+                  </span>
+                ) : (
+                  'pending now'
+                )}
+              </p>
+              {a.notYetDueAmount > 0 ? (
+                <p className="whitespace-nowrap text-xs text-muted-foreground">
+                  + <Money value={a.notYetDueAmount} tone="plain" /> upcoming
+                </p>
+              ) : null}
+            </div>
+          ) : (
+            <div className="text-right">
+              <p className="text-lg font-semibold text-muted-foreground">
+                <Money value={a.notYetDueAmount} tone="plain" />
+              </p>
+              <p className="whitespace-nowrap text-xs text-muted-foreground">
+                upcoming{a.nextDueDate ? <> · due <DateText value={a.nextDueDate} /></> : null}
+              </p>
+            </div>
+          )}
           <div className="flex items-center gap-1.5">
             {a.contact ? (
               <Button variant="outline" size="icon" asChild className={iconButton}>
@@ -179,7 +211,7 @@ export default function DueAccountCard({ account: a, showMember = true, defaultO
             </thead>
             <tbody>
               {a.periods.map((p) => (
-                <tr key={p.period} className="border-t">
+                <tr key={p.period} className={cn('border-t', p.status === 'upcoming' && 'text-muted-foreground')}>
                   <td className="py-1.5">{periodLabel(a.kind, a.frequency, p.period)}</td>
                   <td className="py-1.5"><DateText value={p.dueDate} /></td>
                   <td className="py-1.5 text-right"><Money value={p.expected} tone="plain" /></td>
