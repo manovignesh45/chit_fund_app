@@ -139,7 +139,8 @@ export function EventTime({ value, className }: { value: string; className?: str
 
 /** Headline, cascaded rows and reason for one event. */
 export function EventSummary({ event, compact = false }: { event: AuditEvent; compact?: boolean }) {
-  const extra = event.primary.operation === 'SNAPSHOT' ? '' : childrenSummary(event.children);
+  // The headline already counts the rows of a snapshot or a one-time link backfill.
+  const extra = event.primary.operation === 'SNAPSHOT' || event.primary.action === 'ledger.backfill-links' ? '' : childrenSummary(event.children);
   return (
     <div className="min-w-0 space-y-0.5">
       <p className="break-words text-sm text-foreground">

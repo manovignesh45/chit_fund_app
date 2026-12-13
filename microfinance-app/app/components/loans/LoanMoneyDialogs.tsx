@@ -196,7 +196,7 @@ export function LoanTopUpDialog({ loan, open, onOpenChange, onDone, returnFocusR
       returnFocusRef={returnFocusRef}
       footer={<Footer formId={formId} pending={pending} label="Add top-up" disabled={unpaidPeriods(loan, repayments) <= 0} onCancel={() => onOpenChange(false)} />}
     >
-      <form id={formId} onSubmit={submit} className="max-h-[65vh] space-y-4 overflow-y-auto px-0.5 pb-1" noValidate>
+      <form id={formId} onSubmit={submit} className="space-y-4 px-0.5 pb-1 md:max-h-[65vh] md:overflow-y-auto" noValidate>
         <p className="text-sm">
           <span className="text-muted-foreground">Paid by </span>
           <span className="font-medium">{partnerName || 'no partner selected'}</span>
@@ -314,7 +314,7 @@ export function LoanCorrectAmountDialog({ loan, open, onOpenChange, onDone, retu
       returnFocusRef={returnFocusRef}
       footer={<Footer formId={formId} pending={pending} label="Correct amount" onCancel={() => onOpenChange(false)} />}
     >
-      <form id={formId} onSubmit={submit} className="max-h-[65vh] space-y-4 overflow-y-auto px-0.5 pb-1" noValidate>
+      <form id={formId} onSubmit={submit} className="space-y-4 px-0.5 pb-1 md:max-h-[65vh] md:overflow-y-auto" noValidate>
         <div className="grid gap-4 md:grid-cols-2">
           <FormField label="Correct loan amount (₹)" id={`${formId}-amount`} required nativeRequired={false} description={<>Now <Money value={loan.amount} tone="plain" /></>}>
             <Input type="number" inputMode="decimal" min="1" step="1" value={amount} onChange={(e) => setAmount(e.target.value)} autoFocus disabled={pending} />

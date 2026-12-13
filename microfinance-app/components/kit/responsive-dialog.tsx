@@ -75,7 +75,8 @@ export function ResponsiveDialog({ open, onOpenChange, trigger, title, descripti
           <SheetTitle>{title}</SheetTitle>
           {description ? <SheetDescription className={cn(hideDescription && 'sr-only')}>{description}</SheetDescription> : null}
         </SheetHeader>
-        <div className="min-h-0 flex-1">{children}</div>
+        {/* The body scrolls between the fixed header and footer, so long forms never slide under the buttons. */}
+        <div className="-mx-1 min-h-0 flex-1 overflow-y-auto overscroll-contain px-1">{children}</div>
         {footer ? <SheetFooter className="[&>*]:w-full sm:[&>*]:w-auto">{footer}</SheetFooter> : null}
       </SheetContent>
     </Sheet>

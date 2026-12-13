@@ -834,6 +834,10 @@ export function describeEvent(event: Pick<AuditEvent, 'primary' | 'rowCount' | '
   const amount = amountText(row);
   const sameTable = 1 + event.children.filter((c) => c.tableName === row.tableName && c.operation === row.operation && !c.sideEffect).reduce((n, c) => n + c.count, 0);
 
+  if (action === 'ledger.backfill-links') {
+    // The one-time migration that linked existing ledger entries to their records (20261213).
+    return `linked ${sameTable.toLocaleString('en-IN')} existing ${tableLabelPlural('Transaction', sameTable)} to their loans, contributions and auctions (one-time update)`;
+  }
   if (action === 'transaction.classify') return `classified ${sameTable} ${tableLabelPlural('Transaction', sameTable)}${sameTable === 1 ? ` (${target})` : ''}`;
   if (action === 'transactions.recalculate-balances') return 'recalculated running balances';
   if (action === 'template.archive') return `archived ${target}`;

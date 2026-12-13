@@ -225,6 +225,11 @@ test('headlines: ledger corrections (reversal, adjustment, top-up)', () => {
   assert.equal(fmt.describeEvent(ev(down)), 'adjusted Chit contribution on Contribution #44 by −₹500');
   const topUp = entry({ id: 460, type: 'LOAN_DISBURSEMENT', amount: 10000, entryKind: 'TOPUP', loanId: 57 });
   assert.equal(fmt.describeEvent(ev(topUp)), 'recorded a top-up on Loan #57 (Ravi K) — ₹10,000');
+  // The one-time migration that linked existing entries: one headline for all its rows.
+  const backfill = row({ action: 'ledger.backfill-links', tableName: 'Transaction', recordId: 1, operation: 'UPDATE', changedFields: ['loanId'],
+    oldData: { id: 1, loanId: null }, newData: { id: 1, loanId: 57 } });
+  assert.equal(fmt.describeEvent({ primary: backfill, rowCount: 564, children: [{ tableName: 'Transaction', operation: 'UPDATE', count: 563 }], refs }),
+    'linked 564 existing transactions to their loans, contributions and auctions (one-time update)');
   // A top-up done through the loan's Add top-up action (loan.topup): its Loan UPDATE headlines.
   const topUpLoan = row({ action: 'loan.topup', tableName: 'Loan', recordId: 57, changedFields: ['amount', 'installmentAmount'],
     oldData: { id: 57, amount: 30000 }, newData: { id: 57, amount: 40000 } });
