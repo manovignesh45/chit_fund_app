@@ -3,6 +3,7 @@ import prisma from '../../../../lib/prisma';
 import { getCurrentUserId } from '../../../../lib/auth';
 import { TRANSACTION_TYPES_CONFIG } from '../../../../config/config';
 import { buildTransactionWhereClause } from '../../../../lib/transactionWhereBuilder';
+import { parseHideReversed, summaryAmount } from '../../../../lib/ledgerEntries';
 
 // GET /api/transactions/summary
 export async function GET(request: NextRequest) {
@@ -39,7 +40,8 @@ export async function GET(request: NextRequest) {
       advMember,
       advEntity,
       advSubType,
-      q: searchParams.get('q')
+      q: searchParams.get('q'),
+      hideReversed: parseHideReversed(searchParams.get('hideReversed'))
     });
 
     // Fetch all transactions that match the filter
@@ -82,7 +84,8 @@ export async function GET(request: NextRequest) {
 
     // Process each transaction
     for (const transaction of transactions) {
-      const amount = Math.abs(transaction.amount || 0);
+      // Reversals and adjustments keep their sign, so they net against their type.
+      const amount = summaryAmount(transaction);
       const signedAmount = transaction.amount || 0;
 
       // Categorize by transaction type

@@ -505,6 +505,10 @@ export const RECORD_RELATIONS: Partial<Record<AuditedTable, Relation[]>> = {
     { table: 'LoanRecoveryEvent', fk: 'loanId' },
     { table: 'Transaction', ref: 'transactionId', from: 'Loan' },
     { table: 'Transaction', ref: 'transactionId', from: 'Repayment' },
+    // Ledger corrections (lib/ledger): top-ups, and entries linked by Transaction.loanId
+    // (top-up and adjustment entries, reversals, the document charge).
+    { table: 'LoanTopUp', fk: 'loanId' },
+    { table: 'Transaction', fk: 'loanId' },
   ],
   ChitFund: [
     { table: 'Member', fk: 'chitFundId' },
@@ -515,6 +519,8 @@ export const RECORD_RELATIONS: Partial<Record<AuditedTable, Relation[]>> = {
     { table: 'Transaction', ref: 'transactionId', from: 'Contribution' },
     { table: 'Transaction', ref: 'transactionId', from: 'Auction' },
     { table: 'Transaction', fk: 'balanceContributionId', parent: 'Contribution' },
+    { table: 'Transaction', fk: 'contributionId', parent: 'Contribution' },
+    { table: 'Transaction', fk: 'auctionId', parent: 'Auction' },
   ],
   GlobalMember: [
     { table: 'Member', fk: 'globalMemberId' },

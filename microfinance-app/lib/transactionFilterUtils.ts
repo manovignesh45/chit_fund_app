@@ -12,6 +12,8 @@ export interface TransactionFilters {
   advSubType?: string;
   /** Free-text search (list contract `q`). */
   q?: string;
+  /** Leave out both entries of every reversal pair. */
+  hideReversed?: boolean;
 }
 
 export function buildTransactionFilterParams(filters: TransactionFilters): URLSearchParams {
@@ -34,6 +36,9 @@ export function buildTransactionFilterParams(filters: TransactionFilters): URLSe
   }
   if (filters.q) {
     params.append('q', filters.q);
+  }
+  if (filters.hideReversed) {
+    params.append('hideReversed', '1');
   }
   if (filters.showAdvanced) {
     if (filters.advType) params.append('advType', filters.advType);
@@ -65,6 +70,9 @@ export function buildTransactionFilterObject(filters: TransactionFilters) {
   }
   if (filters.q) {
     filterObject.q = filters.q;
+  }
+  if (filters.hideReversed) {
+    filterObject.hideReversed = true;
   }
   if (filters.showAdvanced) {
     if (filters.advType) filterObject.advType = filters.advType;

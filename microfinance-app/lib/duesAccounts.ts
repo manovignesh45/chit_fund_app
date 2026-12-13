@@ -2,6 +2,7 @@
  * Builds per-account dues (one row per loan / chit membership) from the database.
  * Shared by /api/dues (everyone) and the member detail page (one member).
  */
+import { topUpTermsQuery } from './loanTerms';
 import {
   addToAging,
   computeChitMemberDuePeriods,
@@ -76,6 +77,8 @@ export async function buildDueAccounts(
       include: {
         borrower: { select: { id: true, name: true, contact: true } },
         repayments: { select: { period: true, amount: true, paidDate: true, paymentType: true } },
+        // Each period expects the installment in effect on its due date (lib/loanTerms).
+        topUps: topUpTermsQuery(),
       },
     }),
     db.chitFund.findMany({

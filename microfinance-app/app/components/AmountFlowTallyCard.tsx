@@ -218,6 +218,8 @@ function loanReason(loan: TallyLoanDetail): string {
     parts.push('Ledger disbursement is the cash given (amount − charge), not the full loan amount.');
   else if (!near(loan.ledgerDisbursed, loan.amount)) parts.push('Ledger disbursement differs from the loan amount.');
   if (loan.documentCharge > 0 && loan.ledgerDocumentCharge === null) parts.push('No document charge entry for the charge kept back.');
+  else if (loan.ledgerDocumentCharge !== null && !near(loan.ledgerDocumentCharge, loan.documentCharge)) parts.push('Ledger document charge differs from the loan\'s charge.');
+  if (loan.hasCorrections) parts.push('Its entries include reversals, adjustments or top-ups.');
   if (near(loan.difference, 0)) parts.push('The balance is not affected.');
   else parts.push(loan.difference > 0 ? 'The ledger balance is too high by this amount.' : 'The ledger balance is too low by this amount.');
   return parts.join(' ');
@@ -253,10 +255,16 @@ function LoanDrillDown({ loans: all }: { loans: TallyLoanDetail[] }) {
                 <Money value={loan.cashGiven} tone="plain" />
               </p>
               <p className="text-xs text-muted-foreground">
-                Ledger: disbursed <Money value={loan.ledgerDisbursed} fallback="none" tone="plain" /> · doc charge entry{' '}
+                Ledger: disbursed <Money value={loan.ledgerDisbursed} fallback="none" tone="plain" /> · doc charge{' '}
                 <Money value={loan.ledgerDocumentCharge} fallback="none" tone="plain" />
               </p>
               <p className="text-xs text-foreground">{loanReason(loan)}</p>
+              <Link
+                href={`/transactions?advType=loan&advEntity=${loan.id}`}
+                className="inline-block rounded-sm text-xs font-medium text-primary-text underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                Show entries<span className="sr-only"> for loan #{loan.id}</span>
+              </Link>
             </li>
           ))}
         </ul>

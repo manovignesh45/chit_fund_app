@@ -21,9 +21,12 @@ import { GET as getMonthlyChitProfit } from '../../chit-funds/monthly-profit/rou
 import { getActivitiesList, parseActivitiesQuery, wantsActivitiesList } from '../../../../lib/activitiesList';
 import { MAX_PAGE_SIZE } from '../../../../lib/list/types';
 import { computeAmountFlowTally } from '../../../../lib/amountFlowTally';
+import { summaryAmount } from '../../../../lib/ledgerEntries';
 import { getBalanceSummary } from '../../../../lib/balanceCalculator';
 import { auditContext } from '../../../../lib/audit/context';
 import { recordEvent } from '../../../../lib/audit/withAudit';
+import { topUpTermsQuery } from '../../../../lib/loanTerms';
+import { getMonthlyLoanInstallment } from '../../../../lib/monthlyAggregations';
 
 // Use ISR with a 5-minute revalidation period
 export const revalidate = 300; // 5 minutes
@@ -197,7 +200,7 @@ async function getCalendarMonth(request: NextRequest, currentUserId: number) {
       where: auctionWhere,
       orderBy: [{ createdAt: 'desc' }, { date: 'desc' }],
       take: 1000,
-      select: { amount: true },
+      select: { amount: true, entryKind: true, reversesId: true },
     }),
   ]);
 
@@ -216,7 +219,8 @@ async function getCalendarMonth(request: NextRequest, currentUserId: number) {
         }
       : null,
     chitCommission: monthProfit ? { commission: monthProfit.commission, auctionCount: monthProfit.auctionCount } : null,
-    auctionPayoutTotal: auctionPayouts.reduce((sum, t) => sum + Math.abs(t.amount ?? 0), 0),
+    // A reversed payout nets to zero (correction entries keep their sign).
+    auctionPayoutTotal: auctionPayouts.reduce((sum, t) => sum + summaryAmount(t), 0),
   });
 }
 
@@ -239,6 +243,7 @@ async function getAmountFlowTally(currentUserId: number) {
       loans,
       ledgerGroups,
       documentCharges,
+      loanEntries,
       balanceSummary,
       latestTransaction,
     ] = await Promise.all([
@@ -254,7 +259,7 @@ async function getAmountFlowTally(currentUserId: number) {
           amount: true,
           documentCharge: true,
           borrower: { select: { name: true } },
-          transaction: { select: { amount: true, date: true, createdAt: true, from_partner_id: true } },
+          transaction: { select: { id: true, amount: true, date: true, createdAt: true, from_partner_id: true } },
         },
         orderBy: { id: 'asc' },
       }),
@@ -265,8 +270,14 @@ async function getAmountFlowTally(currentUserId: number) {
       }),
       prisma.transaction.findMany({
         where: { createdById: currentUserId, type: 'DOCUMENT_CHARGE' },
-        select: { id: true, amount: true, date: true, note: true, createdAt: true, to_partner_id: true },
+        select: { id: true, amount: true, date: true, note: true, createdAt: true, to_partner_id: true, loanId: true, reversesId: true, entryKind: true },
         orderBy: [{ date: 'asc' }, { id: 'asc' }],
+      }),
+      // Every disbursement entry (original, top-ups, adjustments, reversals): per-loan sums by loanId.
+      prisma.transaction.findMany({
+        where: { createdById: currentUserId, type: 'LOAN_DISBURSEMENT' },
+        select: { id: true, amount: true, loanId: true, reversesId: true, entryKind: true },
+        orderBy: { id: 'asc' },
       }),
       getBalanceSummary(currentUserId),
       // The running total stored on the latest entry (same order as getCurrentTotalBalance).
@@ -289,6 +300,7 @@ async function getAmountFlowTally(currentUserId: number) {
       disbursementCreatedAt: loan.transaction?.createdAt ?? null,
       disbursementPartnerId: loan.transaction?.from_partner_id ?? null,
       ledgerDisbursed: loan.transaction ? loan.transaction.amount : null,
+      disbursementTransactionId: loan.transaction?.id ?? null,
     }));
 
     const tally = computeAmountFlowTally({
@@ -304,6 +316,7 @@ async function getAmountFlowTally(currentUserId: number) {
       ledgerBalance: balanceSummary.totalBalance,
       runningBalance: latestTransaction ? latestTransaction.totalBalance ?? 0 : null,
       loans: tallyLoans,
+      loanEntries,
       documentCharges: documentCharges.map(({ to_partner_id, ...c }) => ({ ...c, partnerId: to_partner_id })),
     });
 
@@ -448,6 +461,7 @@ async function getSummary(request: NextRequest, currentUserId: number) {
         id: true,
         amount: true,
         interestRate: true,
+        topUps: topUpTermsQuery(), // terms before / after each top-up (lib/loanTerms)
         interestPercentage: true,
         documentCharge: true,
         repaymentType: true,
@@ -855,6 +869,7 @@ async function getFinancialData(request: NextRequest, currentUserId: number) {
           id: true,
           amount: true,
           interestRate: true,
+          topUps: topUpTermsQuery(), // terms before / after each top-up (lib/loanTerms)
           interestPercentage: true,
           documentCharge: true,
           repaymentType: true,
@@ -1057,6 +1072,7 @@ async function getFinancialData(request: NextRequest, currentUserId: number) {
           id: true,
           amount: true,
           interestRate: true,
+          topUps: topUpTermsQuery(), // terms before / after each top-up (lib/loanTerms)
           interestPercentage: true,
           documentCharge: true,
           repaymentType: true,
@@ -1719,6 +1735,7 @@ async function getUpcomingEventsForDashboard(userId: number, limit: number = 3) 
           interestPercentage: true,
           remainingAmount: true,
           installmentAmount: true,
+          topUps: topUpTermsQuery(), // terms before / after each top-up (lib/loanTerms)
           borrower: {
             select: {
               id: true,
@@ -1811,15 +1828,9 @@ async function getUpcomingEventsForDashboard(userId: number, limit: number = 3) 
           dueDateNormalized.setHours(0, 0, 0, 0);
           const isDueTomorrow = dueDateNormalized.getTime() === tomorrow.getTime();
 
-          // Get the installment amount
-          let installmentAmount = loanAny.installmentAmount || 0;
-
-          // For Reducing Balance loans, calculate interest-only installment if amount is 0
-          if ((loanAny.loanType === 'Reducing Balance' || loanAny.repaymentType === 'Reducing Balance') && installmentAmount === 0) {
-            const interestPercentage = loanAny.interestPercentage || 0;
-            const remainingAmount = loanAny.remainingAmount || 0;
-            installmentAmount = Math.round((remainingAmount * (interestPercentage / 100)) / 12);
-          }
+          // The installment in effect on the due date (Reducing Balance without a fixed installment:
+          // the month's interest on what is outstanding), lib/monthlyAggregations.
+          const installmentAmount = getMonthlyLoanInstallment(loanAny, dueDate);
 
           // Create event object
           const eventObj: any = {
@@ -1974,6 +1985,7 @@ async function getEventsForMonth(userId: number, year: number, month: number) {
           interestPercentage: true,
           remainingAmount: true,
           installmentAmount: true,
+          topUps: topUpTermsQuery(), // terms before / after each top-up (lib/loanTerms)
           borrower: {
             select: {
               id: true,
@@ -2081,17 +2093,12 @@ async function getEventsForMonth(userId: number, year: number, month: number) {
             status = 'Overdue';
           }
 
-          // Get the installment amount for this loan
-          let installmentAmount = loan.installmentAmount || 0;
-
-          // If paid, use the actual amount from repayment
+          // The installment in effect on the due date (Reducing Balance without a fixed installment:
+          // the month's interest on what is outstanding), lib/monthlyAggregations; if paid, the
+          // actual amount from the repayment.
+          let installmentAmount = getMonthlyLoanInstallment(loan, dueDate);
           if (isPaid && repayment && repayment.amount !== undefined) {
             installmentAmount = repayment.amount;
-          } else if ((loan.loanType === 'Reducing Balance' || loan.repaymentType === 'Reducing Balance') && installmentAmount === 0) {
-            // For Reducing Balance loans, calculate interest-only installment if amount is 0
-            const interestPercentage = (loan as any).interestPercentage || 0;
-            const remainingAmount = (loan as any).remainingAmount || 0;
-            installmentAmount = Math.round((remainingAmount * (interestPercentage / 100)) / 12);
           }
 
           // Create event object with type assertion to allow additional properties
@@ -2449,6 +2456,7 @@ async function getFinancialDataForExport(userId: number, startDate: Date, endDat
         id: true,
         amount: true,
         interestRate: true,
+        topUps: topUpTermsQuery(), // terms before / after each top-up (lib/loanTerms)
         interestPercentage: true,
         documentCharge: true,
         repaymentType: true,

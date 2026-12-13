@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { topUpTermsQuery } from "../../../../lib/loanTerms";
 import prisma from "../../../../lib/prisma";
 import { getCurrentUserId } from "../../../../lib/auth";
 import { computeLoanDuePeriods, getLoanInstallment, summarizePeriods } from "../../../../lib/duesTracker";
@@ -36,6 +37,8 @@ export async function GET(request: NextRequest) {
           },
         },
         repayments: true,
+        // Each period expects the installment in effect on its due date (lib/loanTerms).
+        topUps: topUpTermsQuery(),
       },
     });
 

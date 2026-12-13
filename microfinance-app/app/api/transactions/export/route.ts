@@ -5,6 +5,7 @@ import * as XLSX from 'xlsx';
 import { buildTransactionWhereClause } from '../../../../lib/transactionWhereBuilder';
 import { generateTransactionExportName } from '../../../../lib/transactionExportNameGenerator';
 import { recordAmountCategoryLabel } from '../../../../lib/transactionValidation';
+import { entryKindLabel, parseHideReversed, summaryAmount } from '../../../../lib/ledgerEntries';
 
 export async function GET(request: NextRequest) {
   try {
@@ -42,7 +43,8 @@ export async function GET(request: NextRequest) {
       advMember,
       advEntity,
       advSubType,
-      q: searchParams.get('q')
+      q: searchParams.get('q'),
+      hideReversed: parseHideReversed(searchParams.get('hideReversed'))
     });
 
     // Check if this is a request for partner transactions page (only manual transfers)
@@ -87,6 +89,7 @@ export async function GET(request: NextRequest) {
         },
         fromPartner: true,
         toPartner: true,
+        reversedBy: { select: { id: true } },
       },
     });
 
@@ -215,6 +218,11 @@ export async function GET(request: NextRequest) {
           ? stripRupee(transaction.totalBalance)
           : '-',
         'Category': transaction.type === 'RECORD_AMOUNT' ? recordAmountCategoryLabel(transaction.category) : '',
+        // Corrections (lib/ledger): Reversal / Adjustment / Top-up, or "Reversed" on an original
+        // that has a reversal; the two id columns tie a pair together.
+        'Entry Kind': entryKindLabel(transaction.entryKind) ?? (transaction.reversedBy ? 'Reversed' : ''),
+        'Reverses': transaction.reversesId ? `#${transaction.reversesId}` : '',
+        'Reversed By': transaction.reversedBy ? `#${transaction.reversedBy.id}` : '',
         'Note': transaction.note || ''
       };
     });
@@ -237,6 +245,9 @@ export async function GET(request: NextRequest) {
       { width: 18 }, // Partner Balance
       { width: 18 }, // Total Balance
       { width: 20 }, // Category
+      { width: 12 }, // Entry Kind
+      { width: 10 }, // Reverses
+      { width: 12 }, // Reversed By
       { width: 30 }  // Note
     ];
 
@@ -332,7 +343,8 @@ export async function GET(request: NextRequest) {
 
       // Process each transaction for summary
       for (const transaction of summaryTransactions) {
-        const amount = Math.abs(transaction.amount || 0);
+        // Reversals and adjustments keep their sign, so they net against their type.
+        const amount = summaryAmount(transaction);
         const signedAmount = transaction.amount || 0;
 
         // Categorize by transaction type

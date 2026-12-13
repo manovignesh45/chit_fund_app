@@ -17,6 +17,8 @@ import { calculateChitFundProfitUpToCurrentMonth } from './financialUtils';
 // TYPE DEFINITIONS
 // ============================================================================
 
+import type { TopUpTermsLike } from './loanTerms';
+
 export interface PeriodRange {
   startDate: Date;
   endDate: Date;
@@ -33,6 +35,8 @@ export interface LoanWithRepayments {
   loanType: string;
   interestPercentage?: number;
   disbursementDate: Date;
+  /** Top-ups with their stored terms (lib/loanTerms topUpTermsQuery): payments are priced on their dates. */
+  topUps?: TopUpTermsLike[] | null;
   repayments: Array<{
     id: number;
     amount: number;

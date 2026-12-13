@@ -9,6 +9,7 @@
  */
 import { calculateChitPayoutCommission, getChitTermContribution } from './chitCommission';
 import { calculateLoanProfit } from './financialUtils';
+import type { TopUpTermsLike } from './loanTerms';
 import { LEDGER_TYPE_EFFECT } from './amountFlowTally';
 import { NON_RECOVERABLE, roundMoney } from './loanRecovery';
 import { RECORD_AMOUNT_CATEGORIES, categoryAllowsDirection, isRecordAmountCategory } from './recordAmountCategories';
@@ -65,6 +66,8 @@ export interface ItrLoanRow {
   remainingAmount: number;
   borrower?: { name: string } | null;
   repayments: ItrRepaymentRow[];
+  /** Top-ups with their stored terms (lib/loanTerms): interest prices each payment on its date. */
+  topUps?: TopUpTermsLike[] | null;
 }
 
 export interface ItrAuctionRow {
@@ -487,6 +490,8 @@ export function buildItrReport(input: ItrReportInput, options: ItrReportOptions)
         const terms = {
           amount: loan.amount, interestRate: loan.interestRate, interestPercentage: loan.interestPercentage ?? null,
           documentCharge: loan.documentCharge ?? 0, repaymentType: loan.repaymentType, loanType: loan.loanType,
+          // A top-up changes the monthly interest from its date: each payment is priced on its date.
+          disbursementDate: loan.disbursementDate, topUps: loan.topUps ?? null,
         };
         // Interest up to each bound; differencing cancels the document charge calculateLoanProfit adds.
         const profitBefore = (bound: number) => toPaise(calculateLoanProfit(terms, repayments.filter((r) => r.paidDate.getTime() < bound)));
@@ -627,9 +632,11 @@ export function buildItrReport(input: ItrReportInput, options: ItrReportOptions)
     line.months[i] += lineAmount;
     line.records.push(record);
     if (withShared) {
+      // By the line's side, not the sign: a reversal (negative amount) of a receipt reduces the
+      // partner's receipts instead of showing up as a payment.
       const acc = partnerAcc(move.partnerId);
-      if (move.delta >= 0) acc.in += move.delta;
-      else acc.out -= move.delta;
+      if (side === 'in') acc.in += lineAmount;
+      else acc.out += lineAmount;
     }
 
     if (move.manual && move.category === 'EXPENSE') {

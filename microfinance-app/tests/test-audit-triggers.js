@@ -77,6 +77,14 @@ if (integration) test('database: audit triggers, context, redaction, guard and b
     await tx.$queryRawUnsafe(contextSql(ctx));
     for (const s of statements) await tx.$executeRawUnsafe(s);
   });
+  // "Transaction" is append-only (ledger_transaction_guard, docs/ledger-rules.md): money-column
+  // updates and deletes of fixtures run with the transaction-local maintenance switch, as repair
+  // scripts do. The audit trigger still logs them.
+  const MAINTENANCE = `SELECT set_config('ledger.maintenance', 'on', true)`;
+  const maint = (...statements) => db.$transaction(async (tx) => {
+    await tx.$queryRawUnsafe(MAINTENANCE);
+    for (const s of statements) await tx.$executeRawUnsafe(s);
+  });
 
   const tag = randomUUID().slice(0, 8);
   const ids = {};
@@ -160,7 +168,7 @@ if (integration) test('database: audit triggers, context, redaction, guard and b
       assert.equal((await since(m)).length, 0, 'noise-only updates are not logged');
 
       m = await mark();
-      await x(`UPDATE "Transaction" SET "partnerBalance" = 1, "totalBalance" = 2, amount = 600, "updatedAt" = now() WHERE id = ${ids.Transaction}`);
+      await maint(`UPDATE "Transaction" SET "partnerBalance" = 1, "totalBalance" = 2, amount = 600, "updatedAt" = now() WHERE id = ${ids.Transaction}`);
       await x(`UPDATE "Loan" SET "overdueAmount" = 0, "currentMonth" = 5, status = 'Closed', "updatedAt" = now() WHERE id = ${ids.Loan}`);
       const rows = await since(m);
       assert.equal(rows.length, 2);
@@ -256,6 +264,7 @@ if (integration) test('database: audit triggers, context, redaction, guard and b
         // Same transaction, context switched off (as a psql data fix would run): source db, dbUser set.
         await tx.$queryRawUnsafe(`SELECT set_config('audit.source', '', true), set_config('audit.owner_id', '', true), set_config('application_name', 'fix-test-truncate', true)`);
         const m2 = (await tx.$queryRawUnsafe(`SELECT coalesce(max(id), 0)::bigint AS m FROM "AuditLog"`))[0].m;
+        await tx.$queryRawUnsafe(MAINTENANCE); // the cascade reaches "Transaction" (loanId FK), which refuses TRUNCATE otherwise
         await tx.$executeRawUnsafe(`TRUNCATE "Loan" CASCADE`);
         const noCtx = await tx.$queryRawUnsafe(`SELECT * FROM "AuditLog" WHERE id > ${m2} ORDER BY id`);
         const [{ txid }] = await tx.$queryRawUnsafe(`SELECT txid_current()::bigint AS txid`);
@@ -363,7 +372,7 @@ if (integration) test('database: audit triggers, context, redaction, guard and b
         'Member', 'ChitFund', 'ChitFundTemplate', 'GlobalMember', 'Partner', 'User'];
       for (const table of order) {
         const m = await mark();
-        await x(`DELETE FROM "${table}" WHERE id = ${ids[table]}`);
+        await (table === 'Transaction' ? maint : x)(`DELETE FROM "${table}" WHERE id = ${ids[table]}`);
         const rows = await since(m);
         if (table === 'LoanRecoveryEvent') { assert.equal(rows.length, 0, 'LoanRecoveryEvent deletes are not audited'); delete ids[table]; continue; }
         assert.equal(rows.length, 1, `${table} delete rows`);
@@ -380,7 +389,7 @@ if (integration) test('database: audit triggers, context, redaction, guard and b
     const order = ['LoanRecoveryEvent', 'Repayment', 'Loan', 'Auction', 'Contribution', 'Transaction', 'AuctionBooking',
       'ChitFundFixedAmount', 'Member', 'ChitFund', 'ChitFundTemplate', 'GlobalMember', 'Partner', 'User'];
     for (const table of order) {
-      if (ids[table]) await x(`DELETE FROM "${table}" WHERE id = ${ids[table]}`).catch(() => {});
+      if (ids[table]) await (table === 'Transaction' ? maint : x)(`DELETE FROM "${table}" WHERE id = ${ids[table]}`).catch(() => {});
     }
     await db.$disconnect();
   }

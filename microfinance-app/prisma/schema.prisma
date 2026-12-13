@@ -32,6 +32,7 @@ model User {
   orgMessages           Message[]          @relation("OrgMessages")
   messageReadState      MessageReadState[]
   loanRecoveryEvents    LoanRecoveryEvent[]
+  loanTopUps            LoanTopUp[]
   partner               Partner?           @relation("PartnerLogin", fields: [partnerId], references: [id])
   dataOwner             User?              @relation("OrgMembers", fields: [dataOwnerId], references: [id])
   orgMembers            User[]             @relation("OrgMembers")
@@ -127,6 +128,8 @@ model Contribution {
   transaction   Transaction? @relation("ContributionTransaction", fields: [transactionId], references: [id])
   // Later payments toward this contribution's outstanding balance, one ledger entry each.
   balanceTransactions Transaction[] @relation("ContributionBalancePayments")
+  // Every ledger entry of this contribution (original, balance payments, adjustments, reversals).
+  ledgerEntries       Transaction[] @relation("ContributionLedgerEntries")
 
   chitFund    ChitFund @relation(fields: [chitFundId], references: [id], map: "Contribution_chitFundId_fkey")
   member      Member   @relation(fields: [memberId], references: [id], map: "Contribution_memberId_fkey")
@@ -165,6 +168,8 @@ model Auction {
   enteredBy   Partner?     @relation("EnteredAuctions", fields: [entered_by_id], references: [id])
   transaction Transaction? @relation(fields: [transactionId], references: [id])
   // --- End New Relations ---
+  // Every ledger entry of this auction (original payout, adjustments, reversals).
+  ledgerEntries Transaction[] @relation("AuctionLedgerEntries")
 
   chitFund ChitFund @relation(fields: [chitFundId], references: [id], map: "Auction_chitFundId_fkey")
   winner   Member   @relation(fields: [winnerId], references: [id], map: "Auction_winnerId_fkey")
@@ -272,6 +277,9 @@ model Loan {
   paymentSchedules PaymentSchedule[]
   repayments       Repayment[]
   recoveryEvents   LoanRecoveryEvent[]
+  topUps           LoanTopUp[]
+  // Every ledger entry of this loan (disbursement, document charge, top-ups, adjustments, reversals).
+  ledgerEntries    Transaction[]     @relation("LoanLedgerEntries")
 
   @@index([borrowerId])
   @@index([createdById])
@@ -311,6 +319,36 @@ model Repayment {
   @@index([entered_by_id])
   @@index([paidDate])
   @@index([transactionId]) // Added index for the new foreign key
+}
+
+// More money given on an existing loan, on its own date (lib/ledger postAdjustment with entryKind 'TOPUP').
+// The loan's amount = original amount + its top-ups.
+model LoanTopUp {
+  id                        Int      @id @default(autoincrement())
+  loanId                    Int
+  amount                    Float
+  date                      DateTime
+  partnerId                 Int?
+  transactionId             Int?     @unique
+  note                      String?
+  // The loan's terms just before and just after this top-up: lib/loanTerms termsAt prices each
+  // period with the terms in effect on its due date (a Monthly top-up changes interestRate and
+  // installmentAmount). Null only on rows written before these columns existed.
+  previousInterestRate      Float?
+  previousInstallmentAmount Float?
+  newInterestRate           Float?
+  newInstallmentAmount      Float?
+  createdById               Int
+  createdAt                 DateTime @default(now())
+  updatedAt                 DateTime @updatedAt
+
+  loan        Loan         @relation(fields: [loanId], references: [id], onDelete: Cascade)
+  partner     Partner?     @relation(fields: [partnerId], references: [id])
+  transaction Transaction? @relation(fields: [transactionId], references: [id])
+  createdBy   User         @relation(fields: [createdById], references: [id])
+
+  @@index([loanId])
+  @@index([createdById])
 }
 
 model PaymentSchedule {
@@ -388,6 +426,7 @@ model Partner {
   fromTransactions Transaction[] @relation("FromPartnerTransactions")
   toTransactions   Transaction[] @relation("ToPartnerTransactions")
   linkedUsers      User[]        @relation("PartnerLogin")
+  loanTopUps       LoanTopUp[]
 
   @@unique([createdById, code], name: "Partner_createdById_code_key")
   @@index([createdById])
@@ -426,12 +465,32 @@ model Transaction {
   balanceContributionId Int?
   balanceContribution   Contribution? @relation("ContributionBalancePayments", fields: [balanceContributionId], references: [id], onDelete: SetNull)
 
+  // --- Ledger corrections (lib/ledger) ---
+  // null = a normal entry; 'REVERSAL' | 'ADJUSTMENT' | 'TOPUP'.
+  entryKind  String?
+  // Set on a reversal: the entry it cancels (same type and partners, negative amount). One reversal per entry.
+  reversesId Int?         @unique
+  reverses   Transaction? @relation("TransactionReversal", fields: [reversesId], references: [id], onDelete: Restrict)
+  reversedBy Transaction? @relation("TransactionReversal")
+  // Many-to-one links to the record that owns the entry. The 1:1 transactionId on Loan /
+  // Contribution / Auction still points at the original entry only.
+  loanId             Int?
+  ledgerLoan         Loan?         @relation("LoanLedgerEntries", fields: [loanId], references: [id], onDelete: SetNull)
+  contributionId     Int?
+  ledgerContribution Contribution? @relation("ContributionLedgerEntries", fields: [contributionId], references: [id], onDelete: SetNull)
+  auctionId          Int?
+  ledgerAuction      Auction?      @relation("AuctionLedgerEntries", fields: [auctionId], references: [id], onDelete: SetNull)
+  loanTopUp          LoanTopUp?
+
   @@index([createdById])
   @@index([from_partner_id])
   @@index([to_partner_id])
   @@index([type])
   @@index([date])
   @@index([balanceContributionId])
+  @@index([loanId])
+  @@index([contributionId])
+  @@index([auctionId])
 }
 
 model Notification {

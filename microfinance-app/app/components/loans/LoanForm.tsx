@@ -176,10 +176,20 @@ export interface LoanFormProps {
   /** Sends the request. Throw to keep the form open (the page reports the error). */
   onSubmit: (values: LoanFormValues) => Promise<void>;
   cancelHref: string;
+  /**
+   * Edit mode: the amount is read-only (the ledger is append-only: it changes only through
+   * "Add top-up" or "Correct amount", which the page renders here as buttons).
+   */
+  amountActions?: React.ReactNode;
+  /** Values changed outside the form (after a top-up or a correction), merged in when this object changes. */
+  syncValues?: Partial<LoanFormValues> | null;
 }
 
-export function LoanForm({ mode, initialValues, onSubmit, cancelHref }: LoanFormProps) {
+export function LoanForm({ mode, initialValues, onSubmit, cancelHref, amountActions, syncValues }: LoanFormProps) {
   const [values, setValues] = React.useState<LoanFormValues>(initialValues);
+  React.useEffect(() => {
+    if (syncValues) setValues((prev) => ({ ...prev, ...syncValues }));
+  }, [syncValues]);
   const [errors, setErrors] = React.useState<LoanFormErrors>({});
   const [submitting, setSubmitting] = React.useState(false);
   const formRef = React.useRef<HTMLFormElement>(null);
@@ -288,9 +298,23 @@ export function LoanForm({ mode, initialValues, onSubmit, cancelHref }: LoanForm
               <NativeSelect {...bind('status')} options={statusOptions} />
             </FormField>
           ) : null}
-          <FormField label="Loan amount (₹)" required nativeRequired={false} id="amount" error={errors.amount}>
-            <Input type="number" inputMode="decimal" min="1" step="1" {...bind('amount')} />
-          </FormField>
+          {mode === 'edit' ? (
+            <div className="space-y-2">
+              <FormField
+                label="Loan amount (₹)"
+                id="amount"
+                error={errors.amount}
+                description="Changes only with Add top-up (more money given) or Correct amount (typed wrong)."
+              >
+                <Input type="number" {...bind('amount')} readOnly className="bg-muted text-muted-foreground" />
+              </FormField>
+              {amountActions ? <div className="flex flex-wrap gap-2">{amountActions}</div> : null}
+            </div>
+          ) : (
+            <FormField label="Loan amount (₹)" required nativeRequired={false} id="amount" error={errors.amount}>
+              <Input type="number" inputMode="decimal" min="1" step="1" {...bind('amount')} />
+            </FormField>
+          )}
           {isMonthly ? (
             <FormField label="Interest amount (₹)" required nativeRequired={false} id="interestRate" error={errors.interestRate}>
               <Input type="number" inputMode="decimal" min="0" step="1" {...bind('interestRate')} />

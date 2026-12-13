@@ -68,7 +68,10 @@ if (integration) test('database workflow: tenant isolation, snapshots, cash, ret
     const makeLoan = () => db.loan.create({ data: { borrowerId: member.id, createdById: owner.id, amount: 10000,
       remainingAmount: 10000, interestRate: 500, loanType: 'Monthly', repaymentType: 'Monthly', installmentAmount: 2500,
       disbursementDate, duration: 6 } });
-    const context = { ownerId: owner.id, actorId: owner.id, linkedPartnerId: null, entryPartnerName: 'Me' };
+    // Cash entries go through lib/ledger, which needs the audit context the route passes.
+    const audit = { source: 'app', action: 'loan.recovery', reason: null, actorUserId: owner.id, actorName: 'Recovery tester',
+      actorPartnerId: null, dataOwnerId: owner.id, requestId: randomUUID(), ip: null, userAgent: null };
+    const context = { ownerId: owner.id, actorId: owner.id, linkedPartnerId: null, entryPartnerName: 'Me', audit };
     const action = (id, body, ctx = context) => changeLoanRecovery(db, ctx, id, { reason: 'Test recovery action', requestId: randomUUID(), ...body });
     const loan = await makeLoan();
     const marked = await action(loan.id, { action: 'mark', unpaidInterest: 1000 });
@@ -92,9 +95,18 @@ if (integration) test('database workflow: tenant isolation, snapshots, cash, ret
     await assert.rejects(() => action(loan.id, { ...receiptBody, principal: 3000 }), e => e.status === 409);
     let cash = await db.transaction.findUnique({ where: { id: receipt.event.details.transactionId } });
     assert.equal(cash.amount, 2500); assert.equal(cash.partnerBalance, 2500); assert.equal(cash.totalBalance, 2500);
+    assert.equal(cash.loanId, loan.id, 'receipt entry linked to the loan');
     const corrected = await action(loan.id, { action: 'reverse', repaymentId: receipt.event.details.repaymentId });
     assert.equal(corrected.loan.remainingAmount, 10000); assert.equal(corrected.loan.recoveryInterestOutstanding, 1000);
-    assert.equal(await db.transaction.count({ where: { createdById: owner.id } }), 0); assert.equal(await db.repayment.count({ where: { loanId: loan.id } }), 0);
+    // The cash entry stays; a reversal (negative, linked by reversesId, same date) is appended after it.
+    const reversalEntry = await db.transaction.findUnique({ where: { reversesId: cash.id } });
+    assert.ok(reversalEntry, 'reversal posted');
+    assert.equal(reversalEntry.amount, -2500); assert.equal(reversalEntry.type, 'LOAN_REPAYMENT'); assert.equal(reversalEntry.entryKind, 'REVERSAL');
+    assert.equal(reversalEntry.date.getTime(), cash.date.getTime());
+    assert.equal(reversalEntry.partnerBalance, 0); assert.equal(reversalEntry.totalBalance, 0);
+    assert.equal(corrected.event.details.reversalTransactionId, reversalEntry.id);
+    assert.equal(await db.transaction.count({ where: { createdById: owner.id } }), 2); assert.equal(await db.repayment.count({ where: { loanId: loan.id } }), 0);
+    assert.equal((await db.transaction.aggregate({ where: { createdById: owner.id }, _sum: { amount: true } }))._sum.amount, 0, 'the pair nets to zero');
     assert.equal(await db.loanRecoveryEvent.count({ where: { loanId: loan.id } }), 3, 'original receipt and reversal audit survive');
     await assert.rejects(() => action(loan.id, { action: 'reverse', repaymentId: receipt.event.details.repaymentId }), e => e.status === 404 || e.status === 409);
 

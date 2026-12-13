@@ -182,7 +182,7 @@ function ChitFundDetailView() {
       separatorBefore: true,
       confirm: {
         title: `Delete ${fund.name}?`,
-        description: 'Are you sure you want to delete this chit fund? This action cannot be undone. Its members, contributions and auctions are deleted with it.',
+        description: 'Are you sure you want to delete this chit fund? This action cannot be undone. Its members, contributions and auctions are deleted with it, and their money entries in the ledger are reversed (a matching minus entry for each), so the cash totals no longer count this fund.',
         confirmLabel: 'Delete chit fund',
         requireReason: true,
         onConfirm: deleteFund,

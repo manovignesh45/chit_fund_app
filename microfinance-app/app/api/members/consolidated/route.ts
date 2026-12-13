@@ -3,6 +3,7 @@ import prisma from '../../../../lib/prisma';
 import { getCurrentUserId, getActorUserId } from '../../../../lib/auth';
 import { notifyOtherAdmins, getActorName } from '../../../../lib/notifications';
 import { updateOverdueAmountFromRepayments, calculateNextPaymentDate } from '../../../../lib/paymentSchedule';
+import { topUpTermsQuery } from '../../../../lib/loanTerms';
 import { computeChitMemberDuePeriods } from '../../../../lib/duesTracker';
 import { buildDueAccounts } from '../../../../lib/duesAccounts';
 import { parseListParams, type SortTarget } from '../../../../lib/list/server';
@@ -629,6 +630,8 @@ async function getMemberSummary(id: number, currentUserId: number) {
             remainingAmount: true, nonRecoverableAt: true, nonRecoverableReason: true,
             recoveryPrincipalAtMark: true, recoveryDuesAtMark: true, recoveryInterestOutstanding: true,
             recoveryAmount: true, recoveryOutcome: true,
+            // Profit prices each payment with the terms in effect on its date (lib/loanTerms).
+            topUps: topUpTermsQuery(),
             repayments: {
               select: {
                 amount: true, paymentType: true, paidDate: true, period: true,

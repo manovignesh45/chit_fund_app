@@ -1,5 +1,6 @@
 import prisma from './/prisma';
 import { computeLoanDuePeriods, getLoanDueDate, summarizePeriods } from './duesTracker';
+import { hasTopUps, termsForPeriod, topUpTermsQuery } from './loanTerms';
 
 // Use type assertion to handle TypeScript type checking
 const prismaAny = prisma as any;
@@ -289,9 +290,10 @@ export async function getDynamicPaymentSchedule(
  */
 export async function updateOverdueAmountFromRepayments(loanId: number) {
   try {
-    // Get the loan details
+    // Get the loan details (with its top-ups: each period is priced with the terms on its due date)
     const loan = await prismaAny.loan.findUnique({
-      where: { id: loanId }
+      where: { id: loanId },
+      include: { topUps: topUpTermsQuery() }
     });
 
     if (!loan) {
@@ -355,6 +357,12 @@ export async function updateOverdueAmountFromRepayments(loanId: number) {
  * Overdue rule for ordinary loans: a period with a repayment recorded against it is not overdue.
  * Takes the loan and its repayments as arguments so callers can apply it to rows read inside
  * their own database transaction.
+ *
+ * A loan with top-ups (loan.topUps, lib/loanTerms topUpTermsQuery) prices each missed period with
+ * the terms in effect on its due date: the installment then, and for an interest-only period the
+ * principal part then (before the first top-up: amount then ÷ periods, as for any loan; after a
+ * top-up: Monthly installment − monthly interest, Weekly the installment, Reducing Balance amount
+ * then ÷ duration). Loans without top-ups keep the rule below unchanged.
  */
 export function computeOverdueFromRepayments(
   loan: any,
@@ -441,6 +449,27 @@ export function computeOverdueFromRepayments(
     // Calculate overdue amount and missed payments
     let overdueAmount = 0;
     let missedPayments = 0;
+
+    if (hasTopUps(loan.topUps)) {
+      const reducing = loan.loanType === 'Reducing Balance';
+      for (const period of periodsExpected) {
+        const repayment = repaymentsByPeriod.get(period);
+        if (repayment && repayment.paymentType !== 'interestOnly') continue;
+        const terms = termsForPeriod(loan, loan.topUps, period);
+        if (!repayment) {
+          overdueAmount += terms.installmentAmount;
+        } else {
+          const evenSplit = terms.principal / (reducing || loan.repaymentType === 'Monthly' ? loan.duration : loan.duration - 1);
+          overdueAmount += terms.topUpsInEffect === 0 || reducing
+            ? evenSplit
+            : loan.repaymentType === 'Monthly'
+              ? Math.max(0, terms.installmentAmount - terms.interestRate)
+              : terms.installmentAmount;
+        }
+        missedPayments++;
+      }
+      return { overdueAmount, missedPayments };
+    }
 
     // Check each expected period
     for (const period of periodsExpected) {

@@ -45,6 +45,21 @@ export interface TallyLoanInput {
   disbursementPartnerId?: number | null;
   /** Amount of the loan's linked disbursement transaction; null when it has none. */
   ledgerDisbursed: number | null;
+  /** Id of that transaction (Loan.transactionId), so it is not counted twice with `loanEntries`. */
+  disbursementTransactionId?: number | null;
+}
+
+/**
+ * A LOAN_DISBURSEMENT ledger entry, for the per-loan detail: the original (Loan.transactionId),
+ * top-ups, adjustments and reversals, linked to their loan by Transaction.loanId.
+ */
+export interface TallyLoanEntry {
+  id: number;
+  amount: number;
+  loanId?: number | null;
+  /** Set on a reversal: the entry it cancels. */
+  reversesId?: number | null;
+  entryKind?: string | null;
 }
 
 export interface TallyDocumentChargeInput {
@@ -55,6 +70,11 @@ export interface TallyDocumentChargeInput {
   createdAt?: Date | string | null;
   /** to_partner_id */
   partnerId?: number | null;
+  /** Transaction.loanId: linked entries count for that loan without the matcher. */
+  loanId?: number | null;
+  /** Set on a reversal: the entry it cancels (the pair goes with the original). */
+  reversesId?: number | null;
+  entryKind?: string | null;
 }
 
 export interface TallyLoanDetail {
@@ -64,10 +84,13 @@ export interface TallyLoanDetail {
   documentCharge: number;
   /** amount − documentCharge: the cash the borrower got (gross disbursement − charge kept back). */
   cashGiven: number;
+  /** Σ the loan's LOAN_DISBURSEMENT entries (original, top-ups, adjustments, reversals); null with none. */
   ledgerDisbursed: number | null;
-  /** The DOCUMENT_CHARGE ledger entry matched to this loan, if any. */
+  /** Σ the loan's DOCUMENT_CHARGE entries (linked by loanId, else the one matched); null with none. */
   ledgerDocumentCharge: number | null;
   documentChargeTransactionId: number | null;
+  /** Some of them are reversals, adjustments or top-ups. */
+  hasCorrections: boolean;
   /**
    * This loan's effect on the balance difference: cashGiven − ledgerDisbursed + ledgerDocumentCharge.
    * Zero for a loan recorded gross (disbursed = amount, document-charge entry = charge).
@@ -101,6 +124,12 @@ export interface AmountFlowTallyInput {
   /** The running totalBalance stored on the latest transaction (null with no transactions). */
   runningBalance?: number | null;
   loans?: TallyLoanInput[];
+  /**
+   * The owner's LOAN_DISBURSEMENT entries (id, amount, loanId, reversesId). When given, a loan's
+   * ledger disbursement is the sum of its linked entries; without it, `ledgerDisbursed` as passed.
+   */
+  loanEntries?: TallyLoanEntry[];
+  /** The owner's DOCUMENT_CHARGE entries (all of them: linked and unlinked). */
   documentCharges?: TallyDocumentChargeInput[];
 }
 
@@ -188,6 +217,101 @@ export function matchDocumentCharges(
   return { byLoan, unmatched };
 }
 
+export interface LinkedLoanEntries {
+  /** Loan id → Σ its LOAN_DISBURSEMENT entries and the ids counted. */
+  disbursed: Map<number, { amount: number | null; ids: number[]; corrections: boolean }>;
+  /** Loan id → Σ its linked DOCUMENT_CHARGE entries (reversal pairs included) and the ids. */
+  documentCharges: Map<number, { amount: number; ids: number[]; firstId: number; corrections: boolean }>;
+  /** DOCUMENT_CHARGE entries linked to no loan, minus reversals and reversed originals (for the matcher). */
+  unlinkedCharges: TallyDocumentChargeInput[];
+}
+
+const isCorrection = (e: { reversesId?: number | null; entryKind?: string | null }) =>
+  (e.reversesId !== null && e.reversesId !== undefined) || !!e.entryKind;
+
+/**
+ * Group ledger entries by loan. Disbursed = Σ every LOAN_DISBURSEMENT entry linked by loanId,
+ * plus the loan's original entry (Loan.transactionId) when it is not linked, plus the reversals
+ * of any of those; a loan with none falls back to `ledgerDisbursed`. Document charges linked by
+ * loanId (and the reversals of linked ones, either way round) are summed per loan; the rest go to
+ * the matcher, minus reversals and reversed originals (a pair nets to zero and belongs to no loan).
+ */
+export function linkLoanEntries(
+  loans: TallyLoanInput[],
+  loanEntries: TallyLoanEntry[] | undefined,
+  charges: TallyDocumentChargeInput[]
+): LinkedLoanEntries {
+  const loanIds = new Set(loans.map((l) => l.id));
+  const disbursed = new Map<number, { amount: number | null; ids: number[]; corrections: boolean }>();
+
+  for (const loan of loans) {
+    if (!loanEntries) {
+      disbursed.set(loan.id, { amount: loan.ledgerDisbursed, ids: loan.disbursementTransactionId ? [loan.disbursementTransactionId] : [], corrections: false });
+      continue;
+    }
+    const picked = new Map<number, TallyLoanEntry>();
+    for (const e of loanEntries) if (e.loanId === loan.id) picked.set(e.id, e);
+    const originalId = loan.disbursementTransactionId ?? null;
+    const original = originalId !== null ? loanEntries.find((e) => e.id === originalId) : undefined;
+    if (original) picked.set(original.id, original);
+    // Reversals of a picked entry belong to the loan even when they carry no link.
+    for (const e of loanEntries) if (e.reversesId != null && picked.has(e.reversesId)) picked.set(e.id, e);
+    const entries = [...picked.values()];
+    // The original entry is not in the list (another type, or not passed): add the amount given.
+    const fallback = (originalId !== null && !original) || (originalId === null && entries.length === 0) ? loan.ledgerDisbursed : null;
+    if (!entries.length && fallback === null) {
+      disbursed.set(loan.id, { amount: null, ids: [], corrections: false });
+      continue;
+    }
+    disbursed.set(loan.id, {
+      amount: entries.reduce((sum, e) => sum + (e.amount || 0), 0) + (fallback ?? 0),
+      ids: [...entries.map((e) => e.id), ...(fallback !== null && originalId !== null ? [originalId] : [])].sort((a, b) => a - b),
+      corrections: entries.some(isCorrection),
+    });
+  }
+
+  // Document charges: an entry's loan is its loanId (when that loan is in the list); a reversal and
+  // its original share the loan of whichever of the two is linked.
+  const owner = new Map<number, number | null>();
+  for (const c of charges) owner.set(c.id, c.loanId != null && loanIds.has(c.loanId) ? c.loanId : null);
+  for (const c of charges) {
+    if (c.reversesId == null || !owner.has(c.reversesId)) continue;
+    const mine = owner.get(c.id) ?? null;
+    const theirs = owner.get(c.reversesId) ?? null;
+    if (mine === null && theirs !== null) owner.set(c.id, theirs);
+    else if (theirs === null && mine !== null) owner.set(c.reversesId, mine);
+  }
+  const documentCharges = new Map<number, { amount: number; ids: number[]; firstId: number; corrections: boolean }>();
+  const unlinked: TallyDocumentChargeInput[] = [];
+  for (const c of charges) {
+    const loanId = owner.get(c.id) ?? null;
+    if (loanId === null) {
+      unlinked.push(c);
+      continue;
+    }
+    const acc = documentCharges.get(loanId) ?? { amount: 0, ids: [], firstId: c.id, corrections: false };
+    acc.amount += c.amount || 0;
+    acc.ids.push(c.id);
+    if (isCorrection(c)) acc.corrections = true;
+    documentCharges.set(loanId, acc);
+  }
+  // The entry to show: the earliest original (not a correction), else the earliest entry.
+  for (const acc of documentCharges.values()) {
+    const originals = charges.filter((c) => acc.ids.includes(c.id) && !isCorrection(c)).map((c) => c.id);
+    acc.firstId = originals.length ? Math.min(...originals) : Math.min(...acc.ids);
+    acc.ids.sort((a, b) => a - b);
+  }
+
+  // Reversals and reversed originals never go to the matcher: a pair nets to zero and belongs
+  // to no loan (the same rule as lib/documentChargeMatch's candidates on deletion).
+  const reversedIds = new Set(charges.filter((c) => c.reversesId != null).map((c) => c.reversesId as number));
+  return {
+    disbursed,
+    documentCharges,
+    unlinkedCharges: unlinked.filter((c) => c.reversesId == null && !reversedIds.has(c.id)),
+  };
+}
+
 export function computeAmountFlowTally(input: AmountFlowTallyInput): AmountFlowTally {
   const ledger = (type: string) => input.ledgerByType[type] ?? 0;
 
@@ -224,25 +348,35 @@ export function computeAmountFlowTally(input: AmountFlowTallyInput): AmountFlowT
   // plus a document-charge entry when there is a charge). `difference` is the balance effect;
   // a loan recorded net with no charge entry is listed with a zero difference.
   const loans = input.loans ?? [];
-  const { byLoan, unmatched } = matchDocumentCharges(loans, input.documentCharges ?? []);
+  const linked = linkLoanEntries(loans, input.loanEntries, input.documentCharges ?? []);
+  // The matcher only sees the unlinked entries, and only loans with no linked charge entry.
+  const { byLoan, unmatched } = matchDocumentCharges(
+    loans.filter((loan) => !linked.documentCharges.has(loan.id)),
+    linked.unlinkedCharges
+  );
   const loanDetails: TallyLoanDetail[] = [];
   for (const loan of loans) {
     const cashGiven = round2(loanCashGiven(loan));
-    const doc = byLoan.get(loan.id) ?? null;
-    const ledgerDocumentCharge = doc ? round2(doc.amount) : null;
-    const diff = round2(cashGiven - (loan.ledgerDisbursed ?? 0) + (ledgerDocumentCharge ?? 0));
-    const disbursementMismatch = loan.ledgerDisbursed === null || Math.abs(loan.ledgerDisbursed - loan.amount) >= 0.005;
-    const missingDocumentCharge = loan.documentCharge > 0 && !doc;
-    if (!disbursementMismatch && !missingDocumentCharge && Math.abs(diff) < 0.005) continue;
+    const disbursement = linked.disbursed.get(loan.id) ?? { amount: loan.ledgerDisbursed, ids: [], corrections: false };
+    const ledgerDisbursed = disbursement.amount === null ? null : round2(disbursement.amount);
+    const linkedDoc = linked.documentCharges.get(loan.id) ?? null;
+    const matchedDoc = linkedDoc ? null : byLoan.get(loan.id) ?? null;
+    const ledgerDocumentCharge = linkedDoc ? round2(linkedDoc.amount) : matchedDoc ? round2(matchedDoc.amount) : null;
+    const charge = loan.documentCharge || 0;
+    const diff = round2(cashGiven - (ledgerDisbursed ?? 0) + (ledgerDocumentCharge ?? 0));
+    const disbursementMismatch = ledgerDisbursed === null || Math.abs(ledgerDisbursed - loan.amount) >= 0.005;
+    const documentChargeMismatch = ledgerDocumentCharge === null ? charge > 0 : Math.abs(ledgerDocumentCharge - charge) >= 0.005;
+    if (!disbursementMismatch && !documentChargeMismatch && Math.abs(diff) < 0.005) continue;
     loanDetails.push({
       id: loan.id,
       borrower: loan.borrower,
       amount: round2(loan.amount),
-      documentCharge: round2(loan.documentCharge || 0),
+      documentCharge: round2(charge),
       cashGiven,
-      ledgerDisbursed: loan.ledgerDisbursed === null ? null : round2(loan.ledgerDisbursed),
+      ledgerDisbursed,
       ledgerDocumentCharge,
-      documentChargeTransactionId: doc ? doc.id : null,
+      documentChargeTransactionId: linkedDoc ? linkedDoc.firstId : matchedDoc ? matchedDoc.id : null,
+      hasCorrections: disbursement.corrections || !!linkedDoc?.corrections,
       difference: diff,
     });
   }

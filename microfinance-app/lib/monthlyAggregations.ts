@@ -2,6 +2,7 @@
  * Shared monthly expected collection logic (loan repayments + chit contributions).
  * Used by dashboard aggregations and consolidated cash flow projection.
  */
+import { businessDay, hasTopUps, termsAt, type TopUpTermsLike } from './loanTerms';
 
 export interface LoanForAggregation {
   id: number;
@@ -12,6 +13,10 @@ export interface LoanForAggregation {
   disbursementDate: Date | string;
   duration: number;
   repaymentType: string;
+  /** With top-ups (lib/loanTerms topUpTermsQuery) each payment date expects the installment then. */
+  amount?: number | null;
+  interestRate?: number | null;
+  topUps?: readonly TopUpTermsLike[] | null;
 }
 
 export interface ChitFundForAggregation {
@@ -29,6 +34,11 @@ export interface ChitFundForAggregation {
  * stored; each month they owe the interest on what is still outstanding.
  * Shared with the Dues Tracker (duesTracker.getLoanInstallment) so every
  * screen expects the same amount.
+ *
+ * `dueDate` (optional): for a loan with top-ups, the instalment in effect on that date
+ * (lib/loanTerms termsAt); a Reducing Balance loan without a fixed instalment owes the interest
+ * on what was outstanding then (the remaining principal less the top-ups given after that date).
+ * Loans without top-ups, or no date: the current instalment, as before.
  */
 export function getMonthlyLoanInstallment(loan: {
   installmentAmount?: number | null;
@@ -36,12 +46,21 @@ export function getMonthlyLoanInstallment(loan: {
   repaymentType?: string | null;
   remainingAmount?: number | null;
   interestPercentage?: number | null;
-}): number {
-  if (loan.installmentAmount) return loan.installmentAmount;
+  amount?: number | null;
+  interestRate?: number | null;
+  topUps?: readonly TopUpTermsLike[] | null;
+}, dueDate?: Date | string): number {
+  const topUps = dueDate !== undefined && hasTopUps(loan.topUps) ? loan.topUps : null;
+  const installment = topUps ? termsAt(loan, topUps, dueDate!).installmentAmount : loan.installmentAmount;
+  if (installment) return installment;
   const reducing = loan.loanType === 'Reducing Balance' || loan.repaymentType === 'Reducing Balance';
-  return reducing
-    ? Math.round(((loan.remainingAmount || 0) * ((loan.interestPercentage || 0) / 100)) / 12)
-    : 0;
+  if (!reducing) return 0;
+  let remaining = loan.remainingAmount || 0;
+  if (topUps) {
+    const day = businessDay(dueDate!);
+    remaining = Math.max(0, remaining - topUps.filter((t) => day <= businessDay(t.date)).reduce((sum, t) => sum + (t.amount || 0), 0));
+  }
+  return Math.round((remaining * ((loan.interestPercentage || 0) / 100)) / 12);
 }
 
 /** Contribution one member owes for a fund month: month 1 uses the first-month amount. */
@@ -81,6 +100,8 @@ export function computeExpectedLoanRepayment(
 
   for (const loan of allLoans) {
     const installment = getMonthlyLoanInstallment(loan);
+    // A loan with top-ups expects the instalment in effect on each payment date (lib/loanTerms).
+    const installmentOn = (date: Date) => (hasTopUps(loan.topUps) ? getMonthlyLoanInstallment(loan, date) : installment);
     const loanTermEnd = new Date(loan.disbursementDate);
     let paymentDate = new Date(loan.disbursementDate);
 
@@ -89,7 +110,7 @@ export function computeExpectedLoanRepayment(
       paymentDate.setDate(paymentDate.getDate() + 7);
       while (paymentDate <= endDate && paymentDate <= loanTermEnd) {
         if (paymentDate >= startDate) {
-          expectedLoanRepayment += installment;
+          expectedLoanRepayment += installmentOn(paymentDate);
         }
         paymentDate.setDate(paymentDate.getDate() + 7);
       }
@@ -98,7 +119,7 @@ export function computeExpectedLoanRepayment(
       paymentDate.setMonth(paymentDate.getMonth() + 1);
       while (paymentDate <= endDate && paymentDate <= loanTermEnd) {
         if (paymentDate >= startDate) {
-          expectedLoanRepayment += installment;
+          expectedLoanRepayment += installmentOn(paymentDate);
         }
         paymentDate.setMonth(paymentDate.getMonth() + 1);
       }
@@ -154,6 +175,8 @@ export function computeAggregations(
 
   for (const loan of allLoans) {
     const installment = getMonthlyLoanInstallment(loan);
+    // A loan with top-ups expects the instalment in effect on each payment date (lib/loanTerms).
+    const installmentOn = (date: Date) => (hasTopUps(loan.topUps) ? getMonthlyLoanInstallment(loan, date) : installment);
     const loanTermEnd = new Date(loan.disbursementDate);
     let paymentDate = new Date(loan.disbursementDate);
     let period = 1;
@@ -163,7 +186,7 @@ export function computeAggregations(
       paymentDate.setDate(paymentDate.getDate() + 7);
       while (paymentDate <= endDate && paymentDate <= loanTermEnd) {
         if (paymentDate >= startDate) {
-          expectedLoanRepayment += installment;
+          expectedLoanRepayment += installmentOn(paymentDate);
           periodsInRange.add(`${loan.id}-${period}`);
         }
         paymentDate.setDate(paymentDate.getDate() + 7);
@@ -174,7 +197,7 @@ export function computeAggregations(
       paymentDate.setMonth(paymentDate.getMonth() + 1);
       while (paymentDate <= endDate && paymentDate <= loanTermEnd) {
         if (paymentDate >= startDate) {
-          expectedLoanRepayment += installment;
+          expectedLoanRepayment += installmentOn(paymentDate);
           periodsInRange.add(`${loan.id}-${period}`);
         }
         paymentDate.setMonth(paymentDate.getMonth() + 1);

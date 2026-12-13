@@ -33,6 +33,7 @@ function load(file, mocks, suffix = "", globals = {}) {
   vm.runInNewContext(result.outputText, context);
   return context.exports;
 }
+const loanTerms = load("lib/loanTerms.ts", { "./fiscalPeriods": load("lib/fiscalPeriods.ts") });
 async function checkApi(kind, fixtures, check) {
   let user = 42;
   const queries = [];
@@ -51,8 +52,12 @@ async function checkApi(kind, fixtures, check) {
       },
     },
     "../../../../lib/auth": { getCurrentUserId: async () => user },
+    // lib/loanTerms (top-up terms by date, Phase 4b) is pure; the route, duesTracker and
+    // monthlyAggregations import it.
+    "../../../../lib/loanTerms": loanTerms,
     "../../../../lib/duesTracker": load("lib/duesTracker.ts", {
-      "./monthlyAggregations": load("lib/monthlyAggregations.ts", {}),
+      "./monthlyAggregations": load("lib/monthlyAggregations.ts", { "./loanTerms": loanTerms }),
+      "./loanTerms": loanTerms,
     }),
   });
   const request = (query) => ({

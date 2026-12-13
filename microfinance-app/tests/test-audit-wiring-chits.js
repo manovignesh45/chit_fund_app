@@ -143,16 +143,19 @@ async function chitFundFlow(org, who) {
   assert.equal(um.status, 200); assert.equal(um.json.contribution, 9500);
   assertAttributed(um, who, 'chitfund.member.update', ['Member UPDATE']);
 
-  // add-contribution: the ledger entry with the contribution nested in it
+  // add-contribution: the contribution, its ledger entry (linked by contributionId), then its 1:1 link
   const ac = await call(who, C.POST, url('add-contribution', fundId), { method: 'POST', body: { memberId: member1.id, month: 2, amount: 4000, paidDate: '2026-02-10' } });
   assert.equal(ac.status, 201); assert.equal(ac.json.balance, 6000); assert.equal(ac.json.balancePaymentStatus, 'Pending');
-  assertAttributed(ac, who, 'contribution.create', ['Transaction INSERT', 'Contribution INSERT']);
+  assertAttributed(ac, who, 'contribution.create', ['Contribution INSERT', 'Transaction INSERT', 'Contribution UPDATE']);
   const contributionId = ac.json.id;
+  assert.equal((await prisma.transaction.findUnique({ where: { id: ac.json.transactionId } })).contributionId, contributionId, 'entry linked');
 
   // pay-contribution-balance (existing advisory-locked transaction)
   const pb = await call(who, C.POST, url('pay-contribution-balance', fundId), { method: 'POST', body: { contributionId, amount: 6000, paidDate: '2026-03-01' } });
   assert.equal(pb.status, 200); assert.equal(pb.json.balance, 0); assert.equal(pb.json.balancePaymentStatus, 'Paid');
   assertAttributed(pb, who, 'contribution.balance-payment', ['Transaction INSERT', 'Contribution UPDATE']);
+  const pbEntry = await prisma.transaction.findFirst({ where: { balanceContributionId: contributionId } });
+  assert.equal(pbEntry.contributionId, contributionId, 'balance payment linked by contributionId too');
 
   // update-contribution
   const uc = await call(who, C.PUT, url('update-contribution', fundId), { method: 'PUT', body: { contributionId, notes: 'checked' } });
@@ -162,8 +165,9 @@ async function chitFundFlow(org, who) {
   // add-auction (existing transaction; the fund's currentMonth change is noise and logs nothing)
   const aa = await call(who, C.POST, url('add-auction', fundId), { method: 'POST', body: { winnerId: member2.id, month: 1, amount: 27000, date: '2026-01-20' } });
   assert.equal(aa.status, 201); assert.equal(aa.json.winner.id, member2.id);
-  assertAttributed(aa, who, 'auction.create', ['Transaction INSERT', 'Auction INSERT']);
+  assertAttributed(aa, who, 'auction.create', ['Auction INSERT', 'Transaction INSERT', 'Auction UPDATE']);
   const auctionId = aa.json.id;
+  assert.equal((await prisma.transaction.findUnique({ where: { id: aa.json.transactionId } })).auctionId, auctionId, 'entry linked');
 
   // update-auction (auction + the fund's next auction date, one transaction)
   const ua = await call(who, C.PUT, url('update-auction', fundId), { method: 'PUT', body: { auctionId, notes: 'moved', nextAuctionDate: '2026-02-20' } });
@@ -184,12 +188,14 @@ async function chitFundFlow(org, who) {
   assertAttributed(bd, who, 'auction-booking.delete', ['AuctionBooking DELETE']);
   assert.equal(bd.rows[0].oldData.month, 2);
 
-  // delete-auction: the balance replay that follows only touches noise columns, so nothing else is logged
+  // delete-auction: the payout entry gets a reversal (no running balance is replayed), then the
+  // auction goes and the FK sets the auctionId link of the entry and its reversal to NULL.
   const da = await call(who, C.DELETE, url('delete-auction', fundId, '&reason=Wrong%20winner'), { method: 'DELETE', body: { auctionId } });
   assert.equal(da.status, 200);
+  assert.deepEqual(da.json, { success: true, reversedTransactionIds: [aa.json.transactionId] });
   assert.ok(da.rows.every(r => r.reason === 'Wrong winner'), 'auction.delete reason recorded');
-  // Deleting the ledger entry first sets the auction's transactionId to NULL (FK), then the auction goes.
-  assertAttributed(da, who, 'auction.delete', ['Transaction DELETE', 'Auction UPDATE', 'Auction DELETE']);
+  assertAttributed(da, who, 'auction.delete', ['Transaction INSERT', 'Transaction UPDATE', 'Transaction UPDATE', 'Auction DELETE']);
+  assert.equal(da.rows.find(r => r.operation === 'INSERT').newData.amount, -27000);
   assert.equal(await prisma.auction.count({ where: { id: auctionId } }), 0);
 
   // delete-contribution (with its balance payment entry)
@@ -198,7 +204,10 @@ async function chitFundFlow(org, who) {
   const dc = await call(who, C.DELETE, url('delete-contribution', fundId, '&reason=Entered%20twice'), { method: 'DELETE', body: { contributionId: extra.json.id } });
   assert.equal(dc.status, 200);
   assert.ok(dc.rows.every(r => r.reason === 'Entered twice'), 'contribution.delete reason recorded');
-  assertAttributed(dc, who, 'contribution.delete', ['Transaction DELETE', 'Transaction DELETE', 'Contribution UPDATE', 'Contribution DELETE']);
+  // Two reversals; the FKs then null contributionId on all four rows and balanceContributionId on
+  // the balance payment and its reversal (one UPDATE per FK action).
+  assertAttributed(dc, who, 'contribution.delete', ['Transaction INSERT', 'Transaction INSERT', ...times(6, 'Transaction UPDATE'), 'Contribution DELETE']);
+  assert.equal(dc.json.reversedTransactionIds.length, 2);
 
   // delete-member and remove-member
   const m4 = await addNew('Member Four');
@@ -237,22 +246,49 @@ async function chitFundFlow(org, who) {
   const balanceEntry = await prisma.transaction.findFirst({ where: { balanceContributionId: contributionId } });
   assert.ok(balanceEntry, 'the balance payment entry points at the contribution');
 
+  // The fund's live ledger entries (decision D6): the contribution's own entry, its balance
+  // payment and the auction payout. Each gets a reversal; nothing in the ledger is deleted.
+  const originals = await prisma.transaction.findMany({
+    where: { OR: [{ contributionId: contributionId }, { balanceContributionId: contributionId }, { auctionId: snapshot.Auction[0].id }] },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+  });
+  assert.deepEqual(originals.map(o => o.id).sort((a, b) => a - b),
+    [snapshot.Contribution[0].transactionId, balanceEntry.id, snapshot.Auction[0].transactionId].sort((a, b) => a - b), 'three live entries');
+  const links = originals.reduce((n, o) => n + ['contributionId', 'balanceContributionId', 'auctionId'].filter(k => o[k] !== null).length, 0);
+  assert.equal(links, 4);
+
   const del = await call(who, C.DELETE, `${url('delete', fundId)}&reason=${encodeURIComponent('test cleanup')}`, { method: 'DELETE' });
-  assert.equal(del.status, 200); assert.deepEqual(del.json, { success: true });
+  assert.equal(del.status, 200);
+  assert.deepEqual(del.json, { success: true, reversedTransactionIds: originals.map(o => o.id) }, 'reversals in entry order');
   assertAttributed(del, who, 'chitfund.delete', [
     'Contribution DELETE', 'Auction DELETE', ...times(3, 'Member DELETE'), 'AuctionBooking DELETE',
     ...times(3, 'ChitFundFixedAmount DELETE'), 'ChitFund DELETE',
-    'Transaction UPDATE', // the balance payment entry's balanceContributionId is set to NULL by the FK
+    // one reversal per live entry (same type, partners and links, amount negated)
+    ...times(3, 'Transaction INSERT'),
+    // then the FKs null the links of the entries and of their reversals: contributionId on the
+    // contribution's entry and its balance payment, balanceContributionId on the balance payment,
+    // auctionId on the payout (4 on the originals, 4 on the reversals)
+    ...times(8, 'Transaction UPDATE'),
   ]);
   assert.ok(del.rows.every(r => r.reason === 'test cleanup'), 'reason recorded');
   for (const [table, rows] of Object.entries(snapshot)) {
     const logged = del.rows.filter(r => r.tableName === table && r.operation === 'DELETE').map(r => r.oldData).sort((a, b) => a.id - b.id);
     assert.deepEqual(logged, rows, `${table}: full oldData kept`);
   }
-  const fk = del.rows.find(r => r.tableName === 'Transaction');
-  assert.equal(fk.recordId, balanceEntry.id); assert.deepEqual(fk.changedFields, ['balanceContributionId']);
+  const fk = del.rows.filter(r => r.tableName === 'Transaction' && r.operation === 'UPDATE' && r.recordId === balanceEntry.id).map(r => r.changedFields[0]).sort();
+  assert.deepEqual(fk, ['balanceContributionId', 'contributionId']);
+  assert.ok(del.rows.filter(r => r.tableName === 'Transaction' && r.operation === 'UPDATE').every(r => r.changedFields.length === 1), 'only links change');
   assert.equal(await prisma.chitFund.count({ where: { id: fundId } }), 0);
-  assert.ok(await jsonRow('Transaction', balanceEntry.id), 'ledger entries are kept (unchanged behaviour)');
+  for (const o of originals) {
+    const kept = await jsonRow('Transaction', o.id);
+    assert.ok(kept, `entry #${o.id} is kept`);
+    assert.equal(kept.amount, o.amount, `entry #${o.id} keeps its amount`);
+    const rev = await prisma.transaction.findUnique({ where: { reversesId: o.id } });
+    assert.ok(rev, `entry #${o.id} has a reversal`);
+    assert.equal(rev.amount, -o.amount); assert.equal(rev.type, o.type); assert.equal(rev.entryKind, 'REVERSAL');
+    assert.equal(rev.from_partner_id, o.from_partner_id); assert.equal(rev.to_partner_id, o.to_partner_id);
+    assert.equal(rev.date.getTime(), o.date.getTime(), 'dated like the original (decision D1)');
+  }
 }
 
 test('chit fund writes are attributed to the primary admin', async () => {

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import prisma from "../../../../lib/prisma";
 import { getCurrentUserId } from "../../../../lib/auth";
 import { computeAggregations } from "../../../../lib/monthlyAggregations";
+import { topUpTermsQuery } from "../../../../lib/loanTerms";
 
 export async function GET(request: NextRequest) {
   try {
@@ -43,6 +44,7 @@ export async function GET(request: NextRequest) {
             status: "Completed",
             repayments: { some: { paidDate: { gte: overallStart, lte: overallEnd } } },
           },
+          include: { topUps: topUpTermsQuery() }, // installment in effect on each due date (lib/loanTerms)
         }),
         prisma.loan.findMany({
           where: {
@@ -50,6 +52,7 @@ export async function GET(request: NextRequest) {
             status: "Active",
             disbursementDate: { lte: overallEnd },
           },
+          include: { topUps: topUpTermsQuery() }, // installment in effect on each due date (lib/loanTerms)
         }),
         prisma.chitFund.findMany({
           where: {
@@ -110,6 +113,7 @@ export async function GET(request: NextRequest) {
           status: "Completed",
           repayments: { some: { paidDate: { gte: startDate, lte: endDate } } },
         },
+        include: { topUps: topUpTermsQuery() }, // installment in effect on each due date (lib/loanTerms)
       }),
       prisma.loan.findMany({
         where: {
@@ -117,6 +121,7 @@ export async function GET(request: NextRequest) {
           status: "Active",
           disbursementDate: { lte: endDate },
         },
+        include: { topUps: topUpTermsQuery() }, // installment in effect on each due date (lib/loanTerms)
       }),
       prisma.chitFund.findMany({
         where: {

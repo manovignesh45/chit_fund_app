@@ -129,7 +129,9 @@ assert.equal(v.NOTE_SUGGESTIONS.RECORD_AMOUNT, undefined);
 assert.ok(v.NOTE_SUGGESTIONS.PARTNER_TO_PARTNER.length > 0);
 
 // ---- Dues tracker ----
-const d = load("lib/duesTracker.ts", { "./monthlyAggregations": load("lib/monthlyAggregations.ts") });
+// lib/loanTerms (top-up terms by date, Phase 4b) is pure; duesTracker and monthlyAggregations import it.
+const loanTerms = load("lib/loanTerms.ts", { "./fiscalPeriods": load("lib/fiscalPeriods.ts") });
+const d = load("lib/duesTracker.ts", { "./monthlyAggregations": load("lib/monthlyAggregations.ts", { "./loanTerms": loanTerms }), "./loanTerms": loanTerms });
 const asOf = new Date(2026, 9, 30); // 30 Oct 2026
 const all = { start: new Date(0), end: new Date(2026, 10, 30) };
 
@@ -278,6 +280,15 @@ let lockDatabase;
       withAudit: async (_ctx, fn) => prisma.$transaction(fn),
       recordEvent: async () => {},
     },
+    // The real per-owner lock (one $executeRaw on the transaction client, counted by the mock above).
+    "../../../lib/ledger/lock": load("lib/ledger/lock.ts"),
+    // Pure read-side helpers (signed amounts in the email export's summary, hide-reversed filter).
+    "../../../lib/ledgerEntries": load("lib/ledgerEntries.ts"),
+    // The generic (non-manual) POST path appends through lib/ledger; covered against PostgreSQL by
+    // tests/test-ledger-review-fixes.js, not exercised here.
+    "../../../lib/ledger": { appendEntry: async () => { throw new Error("generic POST path is not exercised by this test"); } },
+    "../../../lib/ledger/deletes": { toPublicLedgerError: (error) => error },
+    "../../../lib/apiError": load("lib/apiError.ts", { "next/server": { NextResponse: { json: (body, o) => ({ body, status: o?.status ?? 200 }) } } }),
   }, { URL, Date });
   const today = new Date().toISOString().slice(0, 10);
   const post = (body) =>

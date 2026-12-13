@@ -14,6 +14,11 @@ import { parseListParams } from '../../../lib/list/server';
 import { buildMeta, MAX_PAGE_SIZE } from '../../../lib/list/types';
 import { auditContext, type AuditContext } from '../../../lib/audit/context';
 import { recordEvent, setAuditContext, withAudit } from '../../../lib/audit/withAudit';
+import { lockPartnerBalances } from '../../../lib/ledger/lock';
+import { appendEntry } from '../../../lib/ledger';
+import { toPublicLedgerError } from '../../../lib/ledger/deletes';
+import { errorResponse } from '../../../lib/apiError';
+import { entryKindLabel, parseHideReversed, summaryAmount } from '../../../lib/ledgerEntries';
 
 /** Sort keys accepted by the list (list contract); anything else keeps the legacy order. */
 const TRANSACTION_SORTS = {
@@ -77,7 +82,8 @@ export async function GET(request: NextRequest) {
       advMember,
       advEntity,
       advSubType,
-      q: list.q
+      q: list.q,
+      hideReversed: parseHideReversed(searchParams.get('hideReversed'))
     });
 
     // Focus on specific transactions (e.g. opened from a notification)
@@ -112,11 +118,26 @@ export async function GET(request: NextRequest) {
         loan: true,
         contribution: { include: { member: true } },
         auction: { include: { winner: true } },
+        // Reversal pairs (both directions) and the record a correction entry belongs to.
+        reversedBy: { select: { id: true } },
+        reverses: { select: { note: true } },
+        ledgerLoan: { select: { borrower: { select: { name: true } } } },
+        ledgerContribution: { select: { member: { select: { globalMember: { select: { name: true } } } } } },
+        ledgerAuction: { select: { winner: { select: { globalMember: { select: { name: true } } } } } },
       },
     });
 
+    const rows = transactions.map(({ reversedBy, reverses, ledgerLoan, ledgerContribution, ledgerAuction, ...t }) => ({
+      ...t,
+      reversedById: reversedBy?.id ?? null,
+      // A reversal's own note is "Reversal of #id: reason"; the member name is in the original's.
+      reversesNote: reverses?.note ?? null,
+      linkedMemberName:
+        ledgerLoan?.borrower?.name ?? ledgerContribution?.member?.globalMember?.name ?? ledgerAuction?.winner?.globalMember?.name ?? null,
+    }));
+
     return NextResponse.json({
-      transactions,
+      transactions: rows,
       totalCount,
       page: validPage,
       pageSize: validPageSize,
@@ -132,15 +153,6 @@ export async function GET(request: NextRequest) {
 
 /** Window in which an identical manual entry is treated as an accidental double-submit. */
 const DUPLICATE_WINDOW_MS = 15_000;
-
-/**
- * Serialise manual balance-changing writes per data owner so two concurrent
- * entries cannot both read the same "current balance" and overwrite each other.
- */
-async function lockPartnerBalances(tx: any, userId: number) {
-  // Prisma binds JS integers as bigint; the two-key lock requires two int4 values.
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('partner-balance'), ${userId}::integer)`;
-}
 
 /**
  * Create a manual PARTNER_TO_PARTNER transfer or RECORD_AMOUNT credit/debit.
@@ -339,6 +351,9 @@ async function handleManualTransaction(
   }, { status: 201 });
 }
 
+/** Entry types the generic POST still accepts (besides the manual transfer / Record amount). */
+const GENERIC_ENTRY_TYPES: readonly unknown[] = ['collection', 'expense', 'balance_adjustment'];
+
 // POST /api/transactions
 export async function POST(request: NextRequest) {
   try {
@@ -387,24 +402,37 @@ export async function POST(request: NextRequest) {
       return await handleManualTransaction(currentUserId, actorUserId, activePartner, body, await auditContext(request, manualAction));
     }
 
+    // Other entry types: only the simple ones below (no screen sends them any more: the
+    // Transactions page posts a partner transfer or a Record amount, above). Each is appended by
+    // lib/ledger under the partner-balance lock, in one audited transaction.
+    if (!GENERIC_ENTRY_TYPES.includes(type)) {
+      return NextResponse.json(
+        { error: `Unsupported transaction type "${String(type)}". Record a partner transfer or a Record amount entry instead.` },
+        { status: 400 }
+      );
+    }
+    const parsedAmount = typeof amount === 'number' ? amount : parseFloat(String(amount ?? ''));
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+      return NextResponse.json({ error: 'Please enter an amount greater than zero.' }, { status: 400 });
+    }
+    const transactionDate = date ? new Date(date) : new Date();
+    if (Number.isNaN(transactionDate.getTime())) {
+      return NextResponse.json({ error: 'Please enter a valid date.' }, { status: 400 });
+    }
+
     let fromPartnerId: number | null = null;
     let toPartnerId: number | null = null;
-    let actionPerformerId: number | null = null;
 
     // Determine the 'from' and 'to' based on the transaction type
     switch (type) {
       case 'collection':
         // Money collected by the active partner from an external source.
-        fromPartnerId = null;
         toPartnerId = activePartner.id;
-        actionPerformerId = activePartner.id;
         break;
-      
+
       case 'expense':
         // Money spent by the active partner on an external expense.
         fromPartnerId = activePartner.id;
-        toPartnerId = null;
-        actionPerformerId = activePartner.id;
         break;
 
       case 'balance_adjustment':
@@ -413,142 +441,54 @@ export async function POST(request: NextRequest) {
         if (!to_partner_id) {
           return NextResponse.json({ error: 'For a balance adjustment, the target partner must be specified.' }, { status: 400 });
         }
-        fromPartnerId = null;
         toPartnerId = parseInt(to_partner_id);
-        actionPerformerId = activePartner.id;
-        break;
-
-        
-      default:
-        // Use the IDs provided directly from the form for any other types
-        fromPartnerId = from_partner_id ? parseInt(from_partner_id) : null;
-        toPartnerId = to_partner_id ? parseInt(to_partner_id) : null;
-        actionPerformerId = activePartner.id;
         break;
     }
 
-    // For better display text, fetch the names of the partners involved.
     // Partner ids come from the request: each must be one of this account's partners.
-    const ownPartner = (partnerId: number) =>
-      prisma.partner.findFirst({ where: { id: partnerId, createdById: currentUserId } });
     if ([fromPartnerId, toPartnerId].some((pid) => pid !== null && !Number.isFinite(pid))) {
       return NextResponse.json({ error: 'Partner not found.' }, { status: 404 });
     }
+    const ownPartner = (partnerId: number) =>
+      prisma.partner.findFirst({ where: { id: partnerId, createdById: currentUserId } });
     const fromPartner = fromPartnerId ? await ownPartner(fromPartnerId) : null;
     const toPartner = toPartnerId ? await ownPartner(toPartnerId) : null;
     if ((fromPartnerId && !fromPartner) || (toPartnerId && !toPartner)) {
       return NextResponse.json({ error: 'Partner not found.' }, { status: 404 });
     }
-    const actionPerformer = actionPerformerId ? await ownPartner(actionPerformerId) : activePartner;
 
-    console.log(`Transaction creation - Type: ${type}`);
-    console.log(`From Partner ID: ${fromPartnerId} (${fromPartner?.name || 'N/A'})`);
-    console.log(`To Partner ID: ${toPartnerId} (${toPartner?.name || 'N/A'})`);
-    console.log(`Active Partner: ${activePartner.name} (ID: ${activePartner.id})`);
-
-    // Calculate balance for this transaction
-    const transactionDate = date ? new Date(date) : new Date();
-    
-    // Determine which partner this transaction affects for balance calculation
-    let affectedPartnerId: number | null = null;
-    
-    switch (type) {
-      case 'collection':
-      case 'balance_adjustment':
-      case 'CHIT_CONTRIBUTION':
-      case 'LOAN_REPAYMENT':
-        // These transactions bring money in - affect the receiving partner
-        affectedPartnerId = toPartnerId;
-        break;
-        
-      case 'expense':
-      case 'LOAN_DISBURSEMENT':
-      case 'AUCTION_PAYOUT':
-        // These transactions send money out - affect the sending partner
-        affectedPartnerId = fromPartnerId;
-        break;
-        
-      case 'transfer':
-      case TRANSACTION_TYPES_CONFIG.PARTNER_TO_PARTNER:
-        // For transfers, we store the balance of the sending partner (from_partner)
-        // since they are the one whose balance decreases
-        affectedPartnerId = fromPartnerId;
-        break;
-        
-      default:
-        // For other types, use the primary partner involved
-        affectedPartnerId = toPartnerId || fromPartnerId;
-        break;
-    }
-
-    // Get current balances
-    const currentPartnerBalance = affectedPartnerId 
-      ? await getCurrentPartnerBalance(affectedPartnerId, currentUserId)
-      : 0;
-    const currentTotalBalance = await getCurrentTotalBalance(currentUserId);
-
-    console.log(`Balance calculation for transaction type: ${type}`);
-    console.log(`Affected Partner ID: ${affectedPartnerId}`);
-    console.log(`From Partner ID: ${fromPartnerId}, To Partner ID: ${toPartnerId}`);
-    console.log(`Current Partner Balance: ${currentPartnerBalance}`);
-    console.log(`Current Total Balance: ${currentTotalBalance}`);
-
-    // Calculate new balances
-    const balanceCalculation = calculateTransactionBalance(
-      {
-        type,
-        amount: parseFloat(amount),
-        from_partner_id: fromPartnerId,
-        to_partner_id: toPartnerId
-      },
-      affectedPartnerId,
-      currentPartnerBalance,
-      currentTotalBalance
-    );
-
-    // Save the transaction using the new ID-based foreign keys
+    // Save the entry: lib/ledger works out its running balances under the partner-balance lock.
     const ctx = await auditContext(request, 'transaction.create');
-    const transaction = await withAudit(ctx, (tx) => tx.transaction.create({
-      data: {
+    const transaction = await withAudit(ctx, async (tx) => {
+      const entry = await appendEntry(tx, currentUserId, {
         type,
-        amount: parseFloat(amount),
+        amount: parsedAmount,
         date: transactionDate,
-        note,
-        createdById: currentUserId,
-        
-        // New ID-based foreign keys
-        from_partner_id: fromPartnerId,
-        to_partner_id: toPartnerId,
-        
-        // Balance tracking
-        partnerBalance: balanceCalculation.partnerBalance,
-        totalBalance: balanceCalculation.totalBalance,
-        
-        // Denormalized string fields for easy display (optional but recommended)
-        from_partner: fromPartner?.name || null,
-        to_partner: toPartner?.name || null,
-        action_performer: actionPerformer?.name || activePartner.name,
-        entered_by: activePartner.name,
-      },
-      include: {
-        fromPartner: true, // Include full partner objects in the response
-        toPartner: true,
-      }
-    }));
+        note: typeof note === 'string' ? note : null,
+        fromPartnerId,
+        toPartnerId,
+        // Denormalized names for display
+        fromPartnerName: fromPartner?.name || null,
+        toPartnerName: toPartner?.name || null,
+        actionPerformer: activePartner.name,
+        enteredBy: activePartner.name,
+      });
+      // Same response as before: the entry with its full partner objects.
+      return tx.transaction.findUniqueOrThrow({ where: { id: entry.id }, include: { fromPartner: true, toPartner: true } });
+    });
 
     const actorName = await getActorName(actorUserId);
     await notifyOtherAdmins({
       actorId: actorUserId,
       type: 'transaction',
       title: 'New Transaction',
-      message: `${actorName} added a ${type} transaction of ₹${amount}`,
+      message: `${actorName} added a ${type} transaction of ₹${parsedAmount}`,
       link: '/transactions',
     });
 
     return NextResponse.json(transaction, { status: 201 });
   } catch (error) {
-    console.error('Create transaction failed:', error);
-    return NextResponse.json({ error: 'Failed to create transaction' }, { status: 500 });
+    return errorResponse(toPublicLedgerError(error), 'Create transaction', 'Failed to create transaction');
   }
 }
 
@@ -578,7 +518,8 @@ async function handleEmailExport(request: NextRequest) {
       advMember,
       advEntity,
       advSubType,
-      q
+      q,
+      hideReversed
     } = body;
 
     if (!recipients || recipients.length === 0) {
@@ -611,7 +552,8 @@ async function handleEmailExport(request: NextRequest) {
       advMember,
       advEntity,
       advSubType,
-      q
+      q,
+      hideReversed: hideReversed === true || parseHideReversed(typeof hideReversed === 'string' ? hideReversed : null)
     });
 
     // Get transactions
@@ -638,6 +580,7 @@ async function handleEmailExport(request: NextRequest) {
         },
         fromPartner: true,
         toPartner: true,
+        reversedBy: { select: { id: true } },
       },
     });
 
@@ -799,7 +742,8 @@ async function handleEmailExport(request: NextRequest) {
 
     // Process each transaction for summary calculations
     for (const transaction of transactions) {
-      const amount = Math.abs(transaction.amount || 0);
+      // Reversals and adjustments keep their sign, so they net against their type.
+      const amount = summaryAmount(transaction);
       const signedAmount = transaction.amount || 0;
 
       // Categorize by transaction type
@@ -945,6 +889,9 @@ async function handleEmailExport(request: NextRequest) {
           ? stripRupee(transaction.totalBalance)
           : '-',
         'Category': transaction.type === 'RECORD_AMOUNT' ? recordAmountCategoryLabel(transaction.category) : '-',
+        'Entry Kind': entryKindLabel(transaction.entryKind) ?? (transaction.reversedBy ? 'Reversed' : '-'),
+        'Reverses': transaction.reversesId ? `#${transaction.reversesId}` : '-',
+        'Reversed By': transaction.reversedBy ? `#${transaction.reversedBy.id}` : '-',
         'Note': transaction.note || '-',
       };
     });
@@ -1000,6 +947,9 @@ async function handleEmailExport(request: NextRequest) {
       { width: 18 }, // Partner Balance
       { width: 18 }, // Total Balance
       { width: 20 }, // Category
+      { width: 12 }, // Entry Kind
+      { width: 10 }, // Reverses
+      { width: 12 }, // Reversed By
       { width: 30 }  // Note
     ];
 

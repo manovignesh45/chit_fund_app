@@ -10,9 +10,12 @@
 -- LOAN_DISBURSEMENT entry still exists with the same date. Partner and name are not required
 -- here, so an entry is only called an orphan when no loan at all could own it.
 --
+-- Entries that are already reversed (lib/ledger: deletes post a reversal instead of removing the
+-- entry) and the reversal rows themselves net to zero and are left out.
+--
 -- Output rows (kind):
---   orphan         no existing loan could own this entry: it is stale. Deleting it, then running
---                  "Recalculate balances", lowers that partner's balance by its amount.
+--   orphan         no existing loan could own this entry: it is stale. Reversing it lowers that
+--                  partner's balance by its amount.
 --   check          more entries than loans for this owner, charge and date: one of them is stale,
 --                  but which one needs a look (compare createdAt with the loans' disbursements).
 --   partner total  per owner and partner: the sum and count of the orphan rows, and the
@@ -29,6 +32,8 @@ WITH charge AS (
     JOIN "User" u ON u.id = d."createdById"
     LEFT JOIN "Partner" p ON p.id = d.to_partner_id
    WHERE d.type = 'DOCUMENT_CHARGE'
+     AND d."reversesId" IS NULL
+     AND NOT EXISTS (SELECT 1 FROM "Transaction" r WHERE r."reversesId" = d.id)
 ),
 live_loan AS ( -- loans with a charge whose disbursement entry still exists
   SELECT l."createdById", l."documentCharge", t.date

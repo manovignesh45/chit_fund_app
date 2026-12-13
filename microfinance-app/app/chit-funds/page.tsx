@@ -203,7 +203,8 @@ function ChitFundsList() {
   };
 
   const deleteDescription = (count: number) =>
-    `This action cannot be undone. This will also delete all members, contributions, and auctions associated with ${count === 1 ? 'this chit fund' : 'these chit funds'}.`;
+    `This action cannot be undone. This will also delete all members, contributions, and auctions associated with ${count === 1 ? 'this chit fund' : 'these chit funds'}. ` +
+    `Their money entries in the ledger are reversed (a matching minus entry for each), so the cash totals no longer count ${count === 1 ? 'this fund' : 'these funds'}.`;
 
   const actionsFor = (fund: ChitFundRecord) => (
     <RowActions

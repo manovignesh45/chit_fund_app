@@ -5,6 +5,8 @@ import { ensurePartnerLoginUserInTx } from '../../../../lib/partnerLogins';
 import { auditContext } from '../../../../lib/audit/context';
 import { requireDeleteReason } from '../../../../lib/audit/reason';
 import { withAudit } from '../../../../lib/audit/withAudit';
+import { lockPartnerBalances } from '../../../../lib/ledger/lock';
+import { PublicError } from '../../../../lib/apiError';
 
 export async function GET(
   req: NextRequest,
@@ -126,34 +128,43 @@ export async function DELETE(
       return NextResponse.json({ error: 'Partner not found' }, { status: 404 });
     }
 
-    // Check if partner has any associated transactions
-    const transactionCount = await prisma.transaction.count({
-      where: {
-        OR: [
-          { from_partner: partner.name },
-          { to_partner: partner.name },
-        ],
-        createdById: userId,
-      },
-    });
-
-    if (transactionCount > 0) {
-      return NextResponse.json(
-        { error: 'Cannot delete partner with existing transactions. Please remove all transactions first.' },
-        { status: 400 }
-      );
-    }
-
-    // Delete the partner (its login, if any, is unlinked by the FK: partnerId set null)
+    // Delete the partner (its login, if any, is unlinked by the FK: partnerId set null). A partner
+    // with ledger entries is never deleted: the ledger is append-only, and deleting the partner
+    // would strip its id from every entry (the foreign keys' SET NULL, which the ledger guard
+    // refuses anyway). Entries are matched by partner id (loan, contribution and auction entries
+    // carry no name) and by name (older rows may carry only the name). Counted under the
+    // partner-balance lock, so no entry for this partner can be appended in between.
     const ctx = await auditContext(req, 'partner.delete');
     const missingReason = requireDeleteReason(ctx);
     if (missingReason) return missingReason;
-    await withAudit(ctx, (tx) => tx.partner.delete({
-      where: { id: partnerId },
-    }));
+    await withAudit(ctx, async (tx) => {
+      await lockPartnerBalances(tx, userId);
+      const entryCount = await tx.transaction.count({
+        where: {
+          createdById: userId,
+          OR: [
+            { from_partner_id: partnerId },
+            { to_partner_id: partnerId },
+            { from_partner: partner.name },
+            { to_partner: partner.name },
+          ],
+        },
+      });
+      if (entryCount > 0) {
+        throw new PublicError(
+          `Cannot delete ${partner.name}: ${entryCount} ledger ${entryCount === 1 ? 'entry belongs' : 'entries belong'} to this partner, ` +
+            'and ledger entries are kept for good. Mark the partner inactive instead.',
+          409
+        );
+      }
+      await tx.partner.delete({ where: { id: partnerId } });
+    });
 
     return NextResponse.json({ message: 'Partner deleted successfully' });
   } catch (error: any) {
+    if (error instanceof PublicError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
     console.error('Error deleting partner:', error);
     return NextResponse.json(
       { error: 'Failed to delete partner' },

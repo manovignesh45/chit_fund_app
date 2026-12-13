@@ -70,7 +70,39 @@ export interface LoanRecord {
   recoveryOutcome?: string | null;
   /** Server-computed (detail only). */
   totalProfit?: number;
+  /** Detail only: the loan's repayments (amount, period, type) and its top-ups, oldest first. */
+  repayments?: { amount: number; period: number; paymentType: string; paidDate: string; principalComponent?: number | null; interestComponent?: number | null }[];
+  topUps?: LoanTopUpRecord[];
+  transactionId?: number | null;
   _count?: { repayments: number };
+}
+
+/** More money given on a loan later (decision D3): its own date, paid by a partner. */
+export interface LoanTopUpRecord {
+  id: number;
+  amount: number;
+  date: string;
+  note?: string | null;
+  createdAt?: string;
+  transactionId?: number | null;
+  partner?: { id: number; name: string } | null;
+  /** The loan's terms just before / after the top-up (lib/loanTerms termsAt). */
+  previousInterestRate?: number | null;
+  previousInstallmentAmount?: number | null;
+  newInterestRate?: number | null;
+  newInstallmentAmount?: number | null;
+}
+
+/** Body of POST action=topup. The paying partner is the active partner (x-active-partner). */
+export interface LoanTopUpBody {
+  amount: number;
+  /** YYYY-MM-DD */
+  date: string;
+  /** Monthly loans only: the new monthly interest. */
+  interestRate?: number;
+  installmentAmount?: number;
+  /** Reason / note (5+ characters), also the audit reason. */
+  note: string;
 }
 
 export interface LoanSchedule {
@@ -187,7 +219,19 @@ export const loanWrites = {
   /** `partner` is sent as x-active-partner (the selected partner's name, or '' when none). */
   create: (body: Record<string, unknown>, partner: string) =>
     apiFetch<{ id: number }>(consolidated('create'), { method: 'POST', body, headers: { 'x-active-partner': partner } }),
-  update: (id: number, body: Record<string, unknown>) => apiFetch<unknown>(consolidated('update', id), { method: 'PUT', body }),
+  /**
+   * `reason` (5+ characters) is required when the amount, document charge or disbursement date
+   * changes; it is sent as `?reason=` and kept in the audit log with the ledger corrections.
+   */
+  update: (id: number, body: Record<string, unknown>, reason?: string) =>
+    apiFetch<{ ledgerEntryIds?: number[]; ledgerEntries?: { id: number; type: string; amount: number; entryKind: string | null; reversesId: number | null }[] }>(`${consolidated('update', id)}${reason ? withReason(reason) : ''}`, { method: 'PUT', body }),
+  /** Add a top-up. `partner` is sent as x-active-partner: the partner who paid it. */
+  topUp: (id: number, body: LoanTopUpBody, partner: string) =>
+    apiFetch<{ loan: LoanRecord; ledgerEntryIds: number[] }>(`${consolidated('topup', id)}${withReason(body.note)}`, {
+      method: 'POST',
+      body,
+      headers: { 'x-active-partner': partner },
+    }),
   /** `reason` (required, 5+ characters) is sent as `?reason=` and kept in the audit log. */
   remove: (id: number, reason: string) =>
     apiFetch<{ message?: string; documentChargeWarning?: string; documentChargeCandidateIds?: number[] }>(

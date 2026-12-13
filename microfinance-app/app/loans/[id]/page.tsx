@@ -14,14 +14,15 @@ import * as React from 'react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import { toast } from '@/lib/toast';
-import { Ban, CalendarClock, Eye, EyeOff, FileDown, ListOrdered, Pencil, Plus, Receipt, Trash2, Wallet } from 'lucide-react';
+import { Ban, CalendarClock, Eye, EyeOff, FileDown, HandCoins, ListOrdered, Pencil, Plus, Receipt, Trash2, Wallet } from 'lucide-react';
 
 import LoanRecoveryPanel from '@/app/components/loans/LoanRecoveryPanel';
+import { LoanTopUpDialog } from '@/app/components/loans/LoanMoneyDialogs';
 import RepaymentForm from '@/app/components/loans/RepaymentForm';
 import SwipeableTabs from '@/app/components/SwipeableTabs';
 import { RecordHistoryPanel, RecordHistorySkeleton } from '@/app/components/audit/RecordHistoryPanel';
 import { ScheduleTable, Updating, useQuickPay, useRecordPayment, withPending } from '@/app/components/loans/payments';
-import { invalidateLoan, invalidateLoans, loanWrites, useLoan, useLoanSchedules, type LoanRecord } from '@/lib/query/loans';
+import { invalidateLoan, invalidateLoans, loanWrites, useLoan, useLoanSchedules, type LoanRecord, type LoanTopUpRecord } from '@/lib/query/loans';
 import { ApiError } from '@/lib/query/fetcher';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -53,6 +54,29 @@ function endDate(loan: LoanRecord): string | null {
   if (loan.loanType === 'Weekly') end.setDate(start.getDate() + loan.duration * 7);
   else end.setMonth(start.getMonth() + loan.duration);
   return end.toISOString();
+}
+
+/** The loan's top-ups (money given later): date, amount, who paid, note. Compact; stacks on phones. */
+function TopUpList({ topUps }: { topUps: LoanTopUpRecord[] }) {
+  return (
+    <div className="mt-5 border-t pt-4">
+      <h3 className="mb-2 text-sm font-semibold text-foreground">Top-ups</h3>
+      <ul className="divide-y rounded-lg border">
+        {topUps.map((t) => (
+          <li key={t.id} className="flex flex-col gap-1 px-3 py-2 text-sm sm:flex-row sm:items-center sm:gap-4">
+            <span className="flex items-center justify-between gap-3 sm:contents">
+              <DateText value={t.date} className="shrink-0 text-muted-foreground sm:w-28" />
+              <Money value={t.amount} tone="plain" className="font-medium sm:order-last sm:ml-auto" />
+            </span>
+            <span className="min-w-0 text-muted-foreground">
+              Paid by <span className="text-foreground">{t.partner?.name ?? '—'}</span>
+              {t.note ? <span className="block truncate sm:inline sm:before:content-['_·_']" title={t.note}>{t.note}</span> : null}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
 }
 
 function DetailSkeleton() {
@@ -133,6 +157,7 @@ function LoanDetail() {
   // The header menu button (rendered by RowActions), for returning focus after the Mark dialog.
   const menuTrigger = React.useMemo(() => ({ get current() { return document.querySelector<HTMLElement>('button[aria-label="More loan actions"]'); } }), []);
   const [showProfit, setShowProfit] = React.useState(false);
+  const [topUpOpen, setTopUpOpen] = React.useState(false);
   const [exporting, setExporting] = React.useState(false);
 
   if (!loan) {
@@ -189,12 +214,17 @@ function LoanDetail() {
   const deleteLoan = async (reason = '') => {
     const result = await loanWrites.remove(loan.id, reason);
     toast.success('Loan deleted', { description: loan.borrower?.name });
-    if (result?.documentChargeWarning) toast.warning('Document charge entry kept', { description: result.documentChargeWarning, duration: Infinity });
+    if (result?.documentChargeWarning) toast.warning('Check the document charge entry', { description: result.documentChargeWarning, duration: Infinity });
     void invalidateLoans(loan.borrowerId);
     router.push('/loans');
   };
 
+  const canTopUp = loan.status === 'Active' && !loan.nonRecoverableAt;
+  const topUps = loan.topUps ?? [];
+  const topUpTotal = topUps.reduce((sum, t) => sum + t.amount, 0);
+
   const menu: RowAction[] = [
+    ...(canTopUp ? [{ label: 'Add top-up', icon: HandCoins, opensDialog: true, onSelect: () => setTopUpOpen(true) }] : []),
     { label: 'Export to Excel', icon: FileDown, onSelect: () => void exportLoan(), disabled: exporting },
     { label: 'All repayments', icon: ListOrdered, href: `/loans/${loan.id}/repayments` },
     { label: 'Payment schedules page', icon: CalendarClock, href: `/loans/${loan.id}/payment-schedules` },
@@ -229,7 +259,12 @@ function LoanDetail() {
     );
 
   const detailItems = [
-    { label: 'Loan amount', value: <Money value={loan.amount} tone="plain" />, numeric: true },
+    {
+      label: 'Loan amount',
+      value: <Money value={loan.amount} tone="plain" />,
+      numeric: true,
+      hint: topUps.length ? <>Includes <Money value={topUpTotal} tone="plain" /> in {topUps.length === 1 ? '1 top-up' : `${topUps.length} top-ups`}</> : undefined,
+    },
     { label: 'Remaining balance', value: <Updating active={updating}><Money value={loan.remainingAmount} tone="plain" /></Updating>, numeric: true },
     {
       label: 'Overdue',
@@ -336,6 +371,9 @@ function LoanDetail() {
         <StatCard label={`Current ${periodWord.toLowerCase()}`} icon={ListOrdered} value={<Updating active={updating}>{currentPeriod}</Updating>} hint={`${loan.duration} ${loan.loanType === 'Weekly' ? 'weeks' : 'months'} in total`} />
       </div>
 
+      {canTopUp ? (
+        <LoanTopUpDialog loan={loan} open={topUpOpen} onOpenChange={setTopUpOpen} returnFocusRef={menuTrigger} onDone={() => invalidateLoan(loan.id, loan.borrowerId)} />
+      ) : null}
       <LoanRecoveryPanel loan={loan as never} onChange={onRecoveryChange} />
       <LoanRecoveryPanel loan={loan as never} onChange={onRecoveryChange} mode="menu" hideTrigger markRequest={markRequest} returnFocusRef={menuTrigger} />
 
@@ -355,6 +393,7 @@ function LoanDetail() {
           'details',
           <SectionCard>
             <DescriptionList columns={4} items={detailItems} />
+            {topUps.length ? <TopUpList topUps={topUps} /> : null}
           </SectionCard>
         )}
         {panel(
