@@ -54,6 +54,11 @@ COPY --from=build --chown=node:node /app/node_modules/prisma ./node_modules/pris
 COPY --from=build --chown=node:node /app/node_modules/@prisma ./node_modules/@prisma
 COPY --from=build --chown=node:node /app/node_modules/.prisma ./node_modules/.prisma
 COPY --from=build --chown=node:node /app/node_modules/jiti ./node_modules/jiti
+# One-off maintenance scripts, run in the container with jiti (TypeScript, no build step):
+#   node node_modules/jiti/lib/jiti-cli.mjs maintenance/scripts/<script>.ts
+# lib/ is copied as source so the scripts use the app's own logic; the server does not read it.
+COPY --from=build --chown=node:node /app/lib ./maintenance/lib
+COPY --from=build --chown=node:node /app/scripts/backfill-loan-next-payment-date.ts ./maintenance/scripts/
 
 USER node
 EXPOSE 3001
