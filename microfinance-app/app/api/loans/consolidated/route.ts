@@ -33,7 +33,7 @@ import {
   round2,
   weeklyRemainingFromPayments,
 } from "../../../../lib/loanTopUp";
-import { businessDay, termsForPeriod, termsForRepayment, topUpTermsQuery } from "../../../../lib/loanTerms";
+import { businessDay, loanPeriodDueDate, termsForPeriod, termsForRepayment, topUpTermsQuery } from "../../../../lib/loanTerms";
 
 /**
  * A partner login records money only as its own partner: the active partner (x-active-partner)
@@ -586,12 +586,7 @@ async function getRepayments(
     const repaymentsWithDueDate = repayments.map((repayment) => {
       let dueDate = null;
       if (disbursementDate && repayment.period) {
-        dueDate = new Date(disbursementDate);
-        if (repaymentType === "Monthly") {
-          dueDate.setMonth(disbursementDate.getMonth() + repayment.period);
-        } else if (repaymentType === "Weekly") {
-          dueDate.setDate(disbursementDate.getDate() + repayment.period * 7);
-        }
+        dueDate = loanPeriodDueDate(disbursementDate, repaymentType, repayment.period);
       }
       return { ...repayment, dueDate: dueDate ? dueDate.toISOString() : null };
     });
@@ -1166,12 +1161,9 @@ async function createLoan(request: NextRequest, currentUserId: number) {
     }
 
     const disbursementDate = new Date(body.disbursementDate);
-    const initialNextPaymentDate = new Date(disbursementDate);
-    if (body.repaymentType === "Monthly") {
-      initialNextPaymentDate.setMonth(disbursementDate.getMonth() + 1);
-    } else if (body.repaymentType === "Weekly") {
-      initialNextPaymentDate.setDate(disbursementDate.getDate() + 7);
-    }
+    // The first installment falls one period after disbursement. Every repayment type but
+    // Weekly (Monthly, Reducing Balance) is monthly.
+    const initialNextPaymentDate = loanPeriodDueDate(disbursementDate, body.repaymentType, 1);
 
     const loanAmount = parseFloat(body.amount);
     const documentCharge = body.documentCharge ? parseFloat(body.documentCharge) : 0;

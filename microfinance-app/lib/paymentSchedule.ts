@@ -1,6 +1,6 @@
 import prisma from './/prisma';
 import { computeLoanDuePeriods, getLoanDueDate, summarizePeriods } from './duesTracker';
-import { hasTopUps, termsForPeriod, topUpTermsQuery } from './loanTerms';
+import { hasTopUps, loanPeriodDueDate, termsForPeriod, topUpTermsQuery } from './loanTerms';
 
 // Use type assertion to handle TypeScript type checking
 const prismaAny = prisma as any;
@@ -118,13 +118,8 @@ export async function getDynamicPaymentSchedule(
     // Generate all possible periods and their due dates
     const allPeriods: { period: number; dueDate: Date }[] = [];
     for (let i = 1; i <= duration; i++) {
-      const dueDate = new Date(startDate);
-
-      if (repaymentType === 'Monthly') {
-        dueDate.setMonth(startDate.getMonth() + i);
-      } else if (repaymentType === 'Weekly') {
-        dueDate.setDate(startDate.getDate() + (i * 7));
-      }
+      // Every type but Weekly (Monthly, Reducing Balance) falls due monthly.
+      const dueDate = loanPeriodDueDate(startDate, repaymentType, i);
 
       allPeriods.push({ period: i, dueDate });
     }
@@ -190,13 +185,8 @@ export async function getDynamicPaymentSchedule(
     let nextUpcomingPaymentDate = null;
 
     for (let i = 1; i <= duration; i++) {
-      const dueDate = new Date(startDate);
-
-      if (repaymentType === 'Monthly') {
-        dueDate.setMonth(startDate.getMonth() + i);
-      } else if (repaymentType === 'Weekly') {
-        dueDate.setDate(startDate.getDate() + (i * 7));
-      }
+      // Every type but Weekly (Monthly, Reducing Balance) falls due monthly.
+      const dueDate = loanPeriodDueDate(startDate, repaymentType, i);
 
       // Check if there's a repayment for this period
       const repayment = repaymentsByPeriod.get(i);
@@ -552,13 +542,8 @@ export function computeNextPaymentDate(loan: any, currentDate: Date = new Date()
     // Generate all possible due dates
     const dueDates: { period: number; dueDate: Date }[] = [];
     for (let i = 1; i <= duration; i++) {
-      const dueDate = new Date(disbursementDate);
-
-      if (repaymentType === 'Monthly') {
-        dueDate.setMonth(disbursementDate.getMonth() + i);
-      } else if (repaymentType === 'Weekly') {
-        dueDate.setDate(disbursementDate.getDate() + (i * 7));
-      }
+      // Every type but Weekly (Monthly, Reducing Balance) falls due monthly.
+      const dueDate = loanPeriodDueDate(disbursementDate, repaymentType, i);
 
       dueDates.push({ period: i, dueDate });
     }
@@ -673,13 +658,8 @@ export async function recordPaymentForPeriod(
 
     // Calculate the due date for this period
     const disbursementDate = new Date(loan.disbursementDate);
-    const dueDate = new Date(disbursementDate);
-
-    if (loan.repaymentType === 'Monthly') {
-      dueDate.setMonth(disbursementDate.getMonth() + period);
-    } else if (loan.repaymentType === 'Weekly') {
-      dueDate.setDate(disbursementDate.getDate() + (period * 7));
-    }
+    // Every type but Weekly (Monthly, Reducing Balance) falls due monthly.
+    const dueDate = loanPeriodDueDate(disbursementDate, loan.repaymentType, period);
 
     // Always use the exact period specified by the user
     // This ensures the payment is assigned to the period the user selected
@@ -780,13 +760,8 @@ export async function generatePaymentSchedule(loanId: number, loan?: any) {
 
     // Generate payment schedule based on repayment type
     for (let i = 1; i <= duration; i++) {
-      const dueDate = new Date(startDate);
-
-      if (repaymentType === 'Monthly') {
-        dueDate.setMonth(startDate.getMonth() + i);
-      } else if (repaymentType === 'Weekly') {
-        dueDate.setDate(startDate.getDate() + (i * 7));
-      }
+      // Every type but Weekly (Monthly, Reducing Balance) falls due monthly.
+      const dueDate = loanPeriodDueDate(startDate, repaymentType, i);
 
       // Check if this payment is already overdue
       const today = new Date();
