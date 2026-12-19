@@ -19,6 +19,11 @@
  * Usage (from microfinance-app/, with DATABASE_URL set):
  *   npx ts-node --compiler-options '{"module":"CommonJS"}' scripts/backfill-loan-next-payment-date.ts          # dry run: report only
  *   npx ts-node --compiler-options '{"module":"CommonJS"}' scripts/backfill-loan-next-payment-date.ts --apply  # write the changes
+ *
+ * In the production container (Dokploy > app > Docker Terminal, working directory /app; the
+ * image's Dockerfile copies this script and lib/ to /app/maintenance):
+ *   node node_modules/jiti/lib/jiti-cli.mjs maintenance/scripts/backfill-loan-next-payment-date.ts          # dry run
+ *   node node_modules/jiti/lib/jiti-cli.mjs maintenance/scripts/backfill-loan-next-payment-date.ts --apply  # write
  */
 import prisma from '../lib/prisma';
 import { calculateNextPaymentDate } from '../lib/paymentSchedule';
