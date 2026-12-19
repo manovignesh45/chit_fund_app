@@ -1,5 +1,5 @@
 import prisma from './/prisma';
-import { computeLoanDuePeriods, getLoanDueDate, summarizePeriods } from './duesTracker';
+import { computeLoanDuePeriods, getLoanDueDate, getLoanInstallment, summarizePeriods } from './duesTracker';
 import { hasTopUps, loanPeriodDueDate, termsForPeriod, topUpTermsQuery } from './loanTerms';
 
 // Use type assertion to handle TypeScript type checking
@@ -369,8 +369,12 @@ export function computeOverdueFromRepayments(
     const disbursementDate = new Date(loan.disbursementDate);
     let expectedPayments = 0;
 
-    if (loan.repaymentType === 'Monthly') {
-      // For monthly loans, calculate months difference
+    if (loan.repaymentType === 'Weekly') {
+      // For weekly loans, calculate weeks difference
+      const daysDiff = Math.floor((currentDate.getTime() - disbursementDate.getTime()) / (24 * 60 * 60 * 1000));
+      expectedPayments = Math.floor(daysDiff / 7);
+    } else {
+      // Every other type (Monthly, Reducing Balance) falls due monthly: count the months passed
       const monthsDiff = (currentDate.getFullYear() - disbursementDate.getFullYear()) * 12 +
                         (currentDate.getMonth() - disbursementDate.getMonth());
 
@@ -381,10 +385,6 @@ export function computeOverdueFromRepayments(
       if (currentDate.getDate() < disbursementDate.getDate()) {
         expectedPayments--;
       }
-    } else if (loan.repaymentType === 'Weekly') {
-      // For weekly loans, calculate weeks difference
-      const daysDiff = Math.floor((currentDate.getTime() - disbursementDate.getTime()) / (24 * 60 * 60 * 1000));
-      expectedPayments = Math.floor(daysDiff / 7);
     }
 
     // Ensure we don't expect more payments than the loan duration
@@ -447,7 +447,8 @@ export function computeOverdueFromRepayments(
         if (repayment && repayment.paymentType !== 'interestOnly') continue;
         const terms = termsForPeriod(loan, loan.topUps, period);
         if (!repayment) {
-          overdueAmount += terms.installmentAmount;
+          // A Reducing Balance installment is dynamic (stored as 0): the interest then due.
+          overdueAmount += getLoanInstallment(loan, getLoanDueDate(loan.disbursementDate, loan.repaymentType, period));
         } else {
           const evenSplit = terms.principal / (reducing || loan.repaymentType === 'Monthly' ? loan.duration : loan.duration - 1);
           overdueAmount += terms.topUpsInEffect === 0 || reducing
@@ -466,8 +467,9 @@ export function computeOverdueFromRepayments(
       const repayment = repaymentsByPeriod.get(period);
 
       if (!repayment) {
-        // No payment made for this period, add full installment amount to overdue
-        overdueAmount += loan.installmentAmount;
+        // No payment made for this period, add the full installment to overdue
+        // (a Reducing Balance installment is dynamic, stored as 0: the interest due on the balance)
+        overdueAmount += getLoanInstallment(loan);
         missedPayments++;
       } else if (repayment.paymentType === 'interestOnly') {
         // Interest-only payment made, add only principal portion to overdue
@@ -944,135 +946,8 @@ export async function updatePaymentScheduleStatus(
  * @returns Updated loan with new overdue amount and missed payments
  */
 async function updateOverdueAmount(loanId: number) {
-  try {
-    // Get the loan without payment schedules (since they're dynamic)
-    const loan = await prismaAny.loan.findUnique({
-      where: { id: loanId }
-    });
-
-    if (!loan) {
-      throw new Error(`Loan with ID ${loanId} not found`);
-    }
-
-    // If loan is not active, no overdue
-    if (loan.status !== 'Active') {
-      await prismaAny.loan.update({
-        where: { id: loanId },
-        data: {
-          overdueAmount: 0,
-          missedPayments: 0
-        }
-      });
-      return;
-    }
-
-    // Get the current date
-    const currentDate = new Date();
-
-    // Get all repayments for this loan
-    const repayments = await prismaAny.repayment.findMany({
-      where: { loanId },
-      orderBy: { paidDate: 'asc' }
-    });
-
-    // Calculate how many payments should have been made by now
-    const disbursementDate = new Date(loan.disbursementDate);
-    let expectedPayments = 0;
-
-    if (loan.repaymentType === 'Monthly') {
-      // For monthly loans, calculate months difference
-      const monthsDiff = (currentDate.getFullYear() - disbursementDate.getFullYear()) * 12 +
-                        (currentDate.getMonth() - disbursementDate.getMonth());
-
-      // Add 1 because first payment is due after 1 month
-      expectedPayments = Math.max(0, monthsDiff);
-
-      // Adjust if we haven't reached the same day of the month yet
-      if (currentDate.getDate() < disbursementDate.getDate()) {
-        expectedPayments--;
-      }
-    } else if (loan.repaymentType === 'Weekly') {
-      // For weekly loans, calculate weeks difference
-      const daysDiff = Math.floor((currentDate.getTime() - disbursementDate.getTime()) / (24 * 60 * 60 * 1000));
-      expectedPayments = Math.floor(daysDiff / 7);
-    }
-
-    // Ensure we don't expect more payments than the loan duration
-    expectedPayments = Math.min(expectedPayments, loan.duration);
-
-    // Get all repayments sorted by period to handle multiple payments for the same period
-    const repaymentsByPeriod = new Map();
-
-    // Group repayments by period, keeping the most recent one for each period
-    repayments.forEach((repayment: any) => {
-      let periodToUse;
-
-      // If the repayment has a period field, always use it
-      // This is the most reliable way to ensure payments are assigned to the correct period
-      if (repayment.period) {
-        periodToUse = repayment.period;
-      }
-      // For weekly loans without a period field, calculate the period based on the payment date
-      else if (loan.repaymentType === 'Weekly') {
-        periodToUse = getRepaymentWeek(loan.disbursementDate, repayment.paidDate);
-      }
-      // For monthly loans or fallback, use 0 (will be handled differently)
-      else {
-        periodToUse = 0;
-      }
-
-      // If we don't have this period yet, or this is a newer payment for the same period
-      if (!repaymentsByPeriod.has(periodToUse) ||
-          new Date(repaymentsByPeriod.get(periodToUse).paidDate) < new Date(repayment.paidDate)) {
-        repaymentsByPeriod.set(periodToUse, repayment);
-      }
-    });
-
-    // Create an array of periods that should have been paid by now
-    const periodsExpected = Array.from({ length: expectedPayments }, (_, i) => i + 1);
-
-    // Calculate the principal portion of each payment
-    const principalPerPayment = loan.repaymentType === 'Monthly'
-      ? (loan.amount / loan.duration)
-      : (loan.amount / (loan.duration - 1));
-
-    // Calculate the interest portion of each payment
-    const interestPerPayment = loan.installmentAmount - principalPerPayment;
-
-    // Calculate overdue amount and missed payments
-    let overdueAmount = 0;
-    let missedPayments = 0;
-
-    // Check each expected period
-    for (const period of periodsExpected) {
-      const repayment = repaymentsByPeriod.get(period);
-
-      if (!repayment) {
-        // No payment made for this period, add full installment amount to overdue
-        overdueAmount += loan.installmentAmount;
-        missedPayments++;
-      } else if (repayment.paymentType === 'interestOnly') {
-        // Interest-only payment made, add only principal portion to overdue
-        overdueAmount += principalPerPayment;
-        missedPayments++;
-      }
-      // If full payment was made, nothing to add to overdue
-    }
-
-    // Update the loan with the new overdue amount and missed payments
-    await prismaAny.loan.update({
-      where: { id: loanId },
-      data: {
-        overdueAmount,
-        missedPayments
-      }
-    });
-
-    return;
-  } catch (error) {
-    console.error('Error updating overdue amount:', error);
-    throw error;
-  }
+  // Same rule as everywhere else (it used to be a copy that missed Reducing Balance loans).
+  await updateOverdueAmountFromRepayments(loanId);
 }
 
 /**
