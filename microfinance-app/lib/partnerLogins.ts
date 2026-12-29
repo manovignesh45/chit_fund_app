@@ -10,9 +10,10 @@ import { withAudit } from './audit/withAudit';
  *
  * A partner's login is created when the partner is created or re-activated
  * (app/api/partners) and, for partners that predate that, when the primary admin opens
- * the user list (list-users). Each new login gets a random, unusable password: the
- * primary admin sets a real one from the /users page (set-user-password). Existing
- * users are never modified here; read and login paths never write.
+ * the user list (list-users). Each new login gets a made-up, unverified email and a random,
+ * unusable password: from the /users page the primary admin sets the real address and sends
+ * the partner a link to choose a password (lib/accountLinks.ts). Existing users are never
+ * modified here; read and login paths never write.
  *
  * The writing helpers take an optional `db` (default: the shared client). Pass the
  * transaction client of a withAudit() transaction (lib/audit/withAudit.ts) so the created
@@ -21,8 +22,10 @@ import { withAudit } from './audit/withAudit';
 
 type Db = Prisma.TransactionClient;
 
+const slugOf = (name: string): string => name.toLowerCase().replace(/[^a-z0-9]/g, '');
+
 function partnerEmail(partnerName: string, adminEmail: string): string {
-  const slug = partnerName.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const slug = slugOf(partnerName);
   const domain = adminEmail.includes('@') ? adminEmail.split('@')[1] : 'amfincorp.local';
   return `${slug}@${domain}`;
 }
@@ -35,7 +38,7 @@ async function getPrimaryAdmin(db: Db = prisma) {
 }
 
 /** bcrypt hash of 32 random bytes nobody knows: the account exists but cannot be logged into yet. */
-async function unusablePasswordHash(): Promise<string> {
+export async function unusablePasswordHash(): Promise<string> {
   return hash(randomBytes(32).toString('hex'), 10);
 }
 
@@ -194,9 +197,14 @@ export async function findUserByEmailOrUsername(identifier: string) {
 
   if (user) return user;
 
+  if (trimmed.includes('@')) {
+    // Confirmed addresses are stored in lower case (lib/accountLinks.ts).
+    return prisma.user.findUnique({ where: { email: trimmed.toLowerCase() }, include: loginUserInclude });
+  }
+
   const primaryAdmin = await getPrimaryAdmin();
 
-  if (!trimmed.includes('@') && primaryAdmin) {
+  if (primaryAdmin) {
     // Username → partner email e.g. "Mano" → mano@domain.com
     const guessedEmail = partnerEmail(trimmed, primaryAdmin.email);
     user = await prisma.user.findUnique({
@@ -213,6 +221,19 @@ export async function findUserByEmailOrUsername(identifier: string) {
       },
       include: loginUserInclude,
     });
+    if (user) return user;
+
+    // "manov" for "Mano V": worked through the made-up address above until the partner's real
+    // email replaced it, so it keeps working. Ignored if it could mean two logins.
+    const slug = slugOf(trimmed);
+    if (slug) {
+      const members = await prisma.user.findMany({
+        where: { dataOwnerId: primaryAdmin.id, role: 'partner' },
+        include: loginUserInclude,
+      });
+      const matches = members.filter((member) => slugOf(member.name) === slug);
+      if (matches.length === 1) return matches[0];
+    }
   }
 
   return user;

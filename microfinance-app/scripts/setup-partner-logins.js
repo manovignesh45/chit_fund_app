@@ -1,7 +1,7 @@
 /**
  * Create a login account for each active business partner of the primary admin that has none.
- * New logins get a random password nobody knows; the primary admin then sets each partner's
- * password on the /users page ("Set password"). Existing users are never modified.
+ * New logins get a random password nobody knows; the primary admin then sends each partner a
+ * link to choose one from the /users page ("Send password link"). Existing users are never modified.
  * (The app does the same automatically when a partner is created or the admin opens /users.)
  *
  * Usage: node scripts/setup-partner-logins.js

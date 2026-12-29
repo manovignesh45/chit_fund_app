@@ -173,6 +173,24 @@ This is an automated email. Please do not reply to this message.
   }),
 
   // General notification template
+  // A single-use account link (lib/accountLinks.ts)
+  accountLink: (recipientName: string, title: string, message: string, button: string, url: string, hours: number) => ({
+    subject: `${process.env.SMTP_FROM_NAME || 'AM Fincorp'}: ${title}`,
+    html: `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+        <h2 style="color: #2563eb;">${escapeHtml(title)}</h2>
+        <p>Dear ${escapeHtml(recipientName)},</p>
+        <p>${escapeHtml(message)}</p>
+        <p style="margin: 28px 0;">
+          <a href="${escapeHtml(url)}" style="background-color: #2563eb; color: #ffffff; padding: 12px 20px; border-radius: 6px; text-decoration: none;">${escapeHtml(button)}</a>
+        </p>
+        <p style="font-size: 13px; color: #4b5563;">If the button does not work, open this link:<br><span style="word-break: break-all;">${escapeHtml(url)}</span></p>
+        <p style="font-size: 13px; color: #4b5563;">The link works once and expires in ${hours} hours. If you were not expecting this email, ignore it.</p>
+      </div>
+    `,
+    text: `${title}\n\nDear ${recipientName},\n\n${message}\n\n${url}\n\nThe link works once and expires in ${hours} hours. If you were not expecting this email, ignore it.`
+  }),
+
   notification: (recipientName: string, title: string, message: string) => ({
     subject: title,
     html: `

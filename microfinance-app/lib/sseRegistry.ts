@@ -81,7 +81,9 @@ export function createSSERegistry(globalKey: string) {
 /**
  * Opens an SSE stream for `userId` in `registry`. `connected` supplies the payload of the
  * initial `connected` event. `expiresAt` (ms since epoch, e.g. the JWT exp) closes the stream
- * when the session ends, so a stream never outlives the token that opened it.
+ * when the session ends, so a stream never outlives the token that opened it. `signedIn` is asked
+ * at every heartbeat, so the stream also ends when the login is signed out before that (password
+ * reset, login removed, partner deactivated).
  */
 export function openSSEStream(opts: {
   request: Request;
@@ -89,8 +91,9 @@ export function openSSEStream(opts: {
   userId: number;
   connected: () => Promise<unknown>;
   expiresAt?: number | null;
+  signedIn?: () => Promise<boolean>;
 }): Response {
-  const { request, registry, userId, connected, expiresAt } = opts;
+  const { request, registry, userId, connected, expiresAt, signedIn } = opts;
   const clientId = crypto.randomUUID();
   const encoder = new TextEncoder();
   let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
@@ -136,7 +139,11 @@ export function openSSEStream(opts: {
   const stream = new ReadableStream<Uint8Array>({
     async start(c) {
       controller = c;
-      heartbeat = setInterval(() => send(': ping\n\n'), HEARTBEAT_MS);
+      heartbeat = setInterval(() => {
+        send(': ping\n\n');
+        // A failed check (database unavailable) leaves the stream open; the next one decides.
+        signedIn?.().then((ok) => { if (!ok) cleanup(); }, () => {});
+      }, HEARTBEAT_MS);
       if (expiresAt) {
         expiryTimer = setTimeout(cleanup, Math.min(expiresAt - Date.now(), 2 ** 31 - 1));
       }

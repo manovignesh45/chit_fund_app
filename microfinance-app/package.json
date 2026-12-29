@@ -8,11 +8,10 @@
     "start": "next start -p 3001",
     "lint": "eslint .",
     "format": "prettier --write .",
-    "seed": "ts-node --compiler-options '{\"module\":\"CommonJS\"}' prisma/seed.ts",
     "analyze": "ANALYZE=true next build",
     "optimize": "node optimize.js",
     "check-app": "node scripts/check-app.js",
-    "setup-admin": "node scripts/setup-admin.js",
+    "superadmin": "ts-node --compiler-options '{\"module\":\"CommonJS\"}' scripts/superadmin.ts",
     "verify-auth": "node scripts/verify-auth.js",
     "setup-default-partners": "ts-node --compiler-options '{\"module\":\"CommonJS\"}' scripts/setup-default-partners.ts"
   },
@@ -83,8 +82,5 @@
   },
   "engines": {
     "node": ">=18.0.0"
-  },
-  "prisma": {
-    "seed": "ts-node --compiler-options '{\"module\":\"CommonJS\"}' prisma/seed.ts"
   }
 }

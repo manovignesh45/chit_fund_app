@@ -189,9 +189,9 @@ const NAV_BY_HREF = new Map([...NAV_ITEMS, ...TOP_BAR_ITEMS].map((item) => [item
 
 const segmentsOf = (path: string) => path.split('/').filter(Boolean);
 
-/** The shell is not shown on the login page. */
+/** The pages opened without a session (sign in, account links) have no shell. */
 export function isShellless(pathname: string | null | undefined): boolean {
-  return pathname === '/login' || !!pathname?.startsWith('/login/');
+  return pathname === '/login' || pathname === '/account-link' || !!pathname?.startsWith('/login/');
 }
 
 function normalise(pathname: string | null | undefined): string {

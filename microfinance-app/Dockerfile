@@ -58,7 +58,7 @@ COPY --from=build --chown=node:node /app/node_modules/jiti ./node_modules/jiti
 #   node node_modules/jiti/lib/jiti-cli.mjs maintenance/scripts/<script>.ts
 # lib/ is copied as source so the scripts use the app's own logic; the server does not read it.
 COPY --from=build --chown=node:node /app/lib ./maintenance/lib
-COPY --from=build --chown=node:node /app/scripts/backfill-loan-next-payment-date.ts ./maintenance/scripts/
+COPY --from=build --chown=node:node /app/scripts/backfill-loan-next-payment-date.ts /app/scripts/superadmin.ts ./maintenance/scripts/
 
 USER node
 EXPOSE 3001

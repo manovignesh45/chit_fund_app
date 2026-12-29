@@ -16,6 +16,7 @@ Set these as **runtime** environment variables. Nothing is baked into the image,
 | `JWT_SECRET` | Long random string. Changing it signs everyone out. |
 | `INTERNAL_API_KEY` | Long random string, used by the scheduled jobs. |
 | `ADMIN_EMAIL` | Address that receives reports. |
+| `APP_URL` | Optional. The site's address (e.g. `https://app.example.com`), used in the links mailed to partners. Without it, the address the admin is using is taken. |
 | `SMTP_*` | Mail settings, as listed in `.env.example`. |
 
 - The image sets `NODE_ENV=production`, `PORT=3001` and `HOSTNAME=0.0.0.0`.
@@ -24,6 +25,24 @@ Set these as **runtime** environment variables. Nothing is baked into the image,
 - Health check: `GET /api/health`. It returns 200 when the app is up and can reach the database.
 
 Local equivalent: `docker compose up --build`. It uses `.env` as runtime env and maps host port 9693 to container port 3001.
+
+## Superadmin account
+
+The superadmin (primary admin) is created, and its password reset, only on the server. The web app
+has no page or API for either. Open the app's Docker Terminal in Dokploy (working directory `/app`):
+
+```sh
+node node_modules/jiti/lib/jiti-cli.mjs maintenance/scripts/superadmin.ts create          # new database only
+node node_modules/jiti/lib/jiti-cli.mjs maintenance/scripts/superadmin.ts reset-password
+```
+
+The script asks for the password without showing it (at least 12 characters). It does not accept one
+as an argument or environment variable. A reset signs the superadmin out on every device. If more
+than one account has the superadmin role, `reset-password` lists them: check that you know each one.
+Anyone who can open this terminal can do this, so protect the Dokploy login accordingly.
+
+Partner logins are managed by the superadmin on the Users page: the partner confirms their email
+and chooses their password through single-use links.
 
 ## One-time migration baseline (before the first deploy of this image)
 

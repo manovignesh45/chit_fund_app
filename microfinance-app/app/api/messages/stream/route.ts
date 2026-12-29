@@ -19,6 +19,7 @@ export async function GET(request: NextRequest) {
     registry: messageClients,
     userId: actorId,
     expiresAt: await getSessionExpiry(request),
+    signedIn: async () => (await getActorUserId(request)) !== null,
     connected: async () => ({ unreadCount: await getUnreadMessageCount(dataOwnerId, actorId) }),
   });
 }

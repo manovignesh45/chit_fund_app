@@ -4,7 +4,8 @@
  *   const { data } = useUsers(enabled);       // GET /api/user?action=list-users
  *   await userWrites.create(body);            // POST /api/user?action=create-user
  *   await userWrites.remove(userId, reason);  // POST /api/user?action=delete-user&reason=…
- *   await userWrites.setPassword(userId, pw); // POST /api/user?action=set-user-password
+ *   await userWrites.changeEmail(userId, email);        // POST /api/user?action=change-email
+ *   await userWrites.passwordLink(userId, 'copy');      // POST /api/user?action=password-link
  *
  * The writes are plain fetch calls with exactly the headers and bodies the page always
  * sent (credentials are involved: nothing is added). The server enforces who may call them.
@@ -32,6 +33,10 @@ export interface AppUser {
   role: string;
   partnerId?: number | null;
   dataOwnerId?: number | null;
+  /** New address waiting for the partner to confirm it. */
+  pendingEmail?: string | null;
+  /** When `email` was confirmed; null for a made-up or unconfirmed address. */
+  emailVerifiedAt?: string | null;
   createdAt?: string;
   partner?: UserPartner | null;
 }
@@ -40,7 +45,6 @@ export interface AppUser {
 export interface CreateUserBody {
   name: string;
   email: string;
-  password: string;
   partnerId: number | null;
   role: string;
 }
@@ -74,12 +78,16 @@ async function post<T>(action: string, body: unknown, fallback: string): Promise
 }
 
 export const userWrites = {
-  create: (body: CreateUserBody) => post<AppUser>('create-user', body, 'Failed to create user'),
+  create: (body: CreateUserBody) => post<AppUser & { verificationSent: boolean }>('create-user', body, 'Failed to create user'),
   /** `reason` (required, 5+ characters) is sent as `&reason=` and kept in the audit log. */
   remove: (userId: number, reason: string) =>
     post<{ success: boolean }>(`delete-user${withReason(reason)}`, { userId }, 'Failed to delete user'),
-  setPassword: (userId: number, newPassword: string) =>
-    post<{ success: boolean }>('set-user-password', { userId, newPassword }, 'Failed to set password'),
+  /** Sets the address (used once the partner confirms it) and mails the verification link. */
+  changeEmail: (userId: number, email: string) =>
+    post<{ email: string; verified: boolean; verificationSent: boolean }>('change-email', { userId, email }, 'Failed to change the email'),
+  /** A link for the partner to choose a password: mailed, or returned as `url` to share. */
+  passwordLink: (userId: number, delivery: 'email' | 'copy') =>
+    post<{ expiresInHours: number; url?: string; email?: string }>('password-link', { userId, delivery }, 'Failed to create the password link'),
 };
 
 /** After a create or delete: the account list and the partner list (which partners have a login). */
