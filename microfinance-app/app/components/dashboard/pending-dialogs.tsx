@@ -1,7 +1,8 @@
 'use client';
 
 /**
- * The month's pending loan repayments / chit contributions (dashboard Collections tab).
+ * The month's pending loan repayments / chit contributions (dashboard Trends and Monthly
+ * collections tabs).
  * Loaded with next/dynamic when first opened. Each dialog fetches its own list when open
  * and shows loading and errors in place (no alert()).
  */
@@ -23,8 +24,16 @@ export interface PendingDialogProps {
   range: { startDate: string; endDate: string };
   /** e.g. "November 2026" */
   monthLabel: string;
-  /** Unpaid instalments of loans that have since closed: counted for the month, not listed. */
-  closedLoanShortfall?: number;
+  /** Unpaid dues of loans or funds that have since closed: counted for the month, not listed. */
+  closedShortfall?: number;
+}
+
+function NotListed({ amount, children }: { amount: number; children: React.ReactNode }) {
+  return (
+    <p className="mb-4 rounded-lg border bg-muted/60 p-3 text-sm text-muted-foreground">
+      Not listed: <Money value={amount} tone="plain" /> {children}
+    </p>
+  );
 }
 
 function PeriodChips({ periods, label }: { periods?: PendingPeriod[]; label: string }) {
@@ -82,7 +91,7 @@ const duesFooter = (close: () => void) => (
   </>
 );
 
-export function PendingLoansDialog({ open, onOpenChange, range, monthLabel, closedLoanShortfall = 0 }: PendingDialogProps) {
+export function PendingLoansDialog({ open, onOpenChange, range, monthLabel, closedShortfall = 0 }: PendingDialogProps) {
   const query = usePendingLoans(open ? range : null);
   const loans = query.data?.pendingLoans ?? [];
   const total = loans.reduce((sum, loan) => sum + loan.pendingAmount, 0);
@@ -90,15 +99,13 @@ export function PendingLoansDialog({ open, onOpenChange, range, monthLabel, clos
   return (
     <ResponsiveDialog open={open} onOpenChange={onOpenChange} size="lg" title={`Pending loan repayments — ${monthLabel}`} description="Installments due this month with an unpaid balance." hideDescription footer={duesFooter(close)}>
       <div className="max-h-[60vh] overflow-y-auto pr-1">
-        {query.data && closedLoanShortfall > 0 ? (
-          <p className="mb-4 rounded-lg border bg-muted/60 p-3 text-sm text-muted-foreground">
-            Not listed: <Money value={closedLoanShortfall} tone="plain" /> of this month’s installments on loans since completed or marked non-recoverable.
-          </p>
+        {query.data && closedShortfall > 0 ? (
+          <NotListed amount={closedShortfall}>of this month’s installments on loans since completed or marked non-recoverable.</NotListed>
         ) : null}
         {!query.data ? (
           query.error ? <ErrorState compact title="Failed to load pending loans" error={query.error} onRetry={() => void query.mutate()} /> : <Loading />
         ) : loans.length === 0 ? (
-          <EmptyState compact title="No pending loan repayments" description={closedLoanShortfall > 0 ? 'All active loans are up to date for this period.' : 'All loans are up to date for this period.'} />
+          <EmptyState compact title="No pending loan repayments" description={closedShortfall > 0 ? 'All active loans are up to date for this period.' : 'All loans are up to date for this period.'} />
         ) : (
           <>
             <Totals items={[{ label: 'Pending loans', value: loans.length }, { label: 'Total pending', value: <Money value={total} tone="plain" /> }]} />
@@ -138,7 +145,7 @@ export function PendingLoansDialog({ open, onOpenChange, range, monthLabel, clos
   );
 }
 
-export function PendingChitsDialog({ open, onOpenChange, range, monthLabel }: PendingDialogProps) {
+export function PendingChitsDialog({ open, onOpenChange, range, monthLabel, closedShortfall = 0 }: PendingDialogProps) {
   const query = usePendingChits(open ? range : null);
   const funds = query.data?.pendingChitFunds ?? [];
   const total = funds.reduce((sum, fund) => sum + fund.totalPendingAmount, 0);
@@ -147,10 +154,13 @@ export function PendingChitsDialog({ open, onOpenChange, range, monthLabel }: Pe
   return (
     <ResponsiveDialog open={open} onOpenChange={onOpenChange} size="lg" title={`Pending chit fund contributions — ${monthLabel}`} description="Contributions due this month with an unpaid balance." hideDescription footer={duesFooter(close)}>
       <div className="max-h-[60vh] overflow-y-auto pr-1">
+        {query.data && closedShortfall > 0 ? (
+          <NotListed amount={closedShortfall}>of this month’s contributions on chit funds since completed.</NotListed>
+        ) : null}
         {!query.data ? (
           query.error ? <ErrorState compact title="Failed to load pending chit funds" error={query.error} onRetry={() => void query.mutate()} /> : <Loading />
         ) : funds.length === 0 ? (
-          <EmptyState compact title="No pending chit fund contributions" description="All contributions are up to date for this period." />
+          <EmptyState compact title="No pending chit fund contributions" description={closedShortfall > 0 ? 'All active chit funds are up to date for this period.' : 'All contributions are up to date for this period.'} />
         ) : (
           <>
             <Totals

@@ -47,6 +47,8 @@ export interface ChitFundForAggregation {
   members: { id: number }[];
   firstMonthContribution?: number | null;
   chitFundType?: string;
+  /** Contributions still unpaid on a Completed fund are reported as closedChitShortfall. */
+  status?: string;
 }
 
 /**
@@ -249,6 +251,7 @@ export function computeAggregations(
   );
 
   let expectedChitContribution = 0;
+  let closedChitShortfall = 0;
   const chitMonthsInRange = new Set<string>();
 
   for (const cf of allChitFunds) {
@@ -265,8 +268,11 @@ export function computeAggregations(
       month <= cf.duration
     ) {
       if (paymentDate >= startDate) {
-        expectedChitContribution += getMemberContributionForMonth(cf, month) * membersCount;
-        chitMonthsInRange.add(`${cf.id}-${month}`);
+        const key = `${cf.id}-${month}`;
+        const due = getMemberContributionForMonth(cf, month) * membersCount;
+        if (cf.status === 'Completed') closedChitShortfall += Math.max(0, due - (contributionMap.get(key) || 0));
+        expectedChitContribution += due;
+        chitMonthsInRange.add(key);
       }
       paymentDate.setMonth(paymentDate.getMonth() + 1);
       month++;
@@ -285,8 +291,10 @@ export function computeAggregations(
     actualChitContribution,
     totalExpectedAmount: expectedLoanRepayment + expectedChitContribution,
     totalActualAmount: actualLoanRepayment + actualChitContribution,
-    // Unpaid instalments of closed loans: in the expected amount, but no longer listed as pending.
+    // Unpaid dues of closed loans and completed funds: in the expected amounts, but no longer
+    // listed as pending.
     closedLoanShortfall,
+    closedChitShortfall,
   };
 }
 
