@@ -122,7 +122,7 @@ export default function CurrentMonthCollections() {
           <CollectionCard title="Total Collections" expected={data.totalExpectedAmount} collected={data.totalActualAmount} pendingLabel="" />
         </div>
       )}
-      {mounted.loans ? <PendingLoansDialog open={open === 'loans'} onOpenChange={(o) => setOpen(o ? 'loans' : null)} range={range} monthLabel={label} /> : null}
+      {mounted.loans ? <PendingLoansDialog open={open === 'loans'} onOpenChange={(o) => setOpen(o ? 'loans' : null)} range={range} monthLabel={label} closedLoanShortfall={data?.closedLoanShortfall} /> : null}
       {mounted.chits ? <PendingChitsDialog open={open === 'chits'} onOpenChange={(o) => setOpen(o ? 'chits' : null)} range={range} monthLabel={label} /> : null}
     </section>
   );

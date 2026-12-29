@@ -17,6 +17,26 @@ export interface LoanForAggregation {
   amount?: number | null;
   interestRate?: number | null;
   topUps?: readonly TopUpTermsLike[] | null;
+  /**
+   * Set on a loan that no longer runs (closedLoanDate). Its instalments due after this day were
+   * never owed, so they count only if they were paid. null = closed on an unknown day;
+   * undefined = the loan is still running.
+   */
+  closedOn?: Date | string | null;
+}
+
+/**
+ * The day a loan stopped being collected on schedule: a Completed loan's last payment (it may
+ * have been paid off early), or the day a loan was marked Non-Recoverable. undefined for a
+ * running loan.
+ */
+export function closedLoanDate(
+  loan: { status: string; nonRecoverableAt?: Date | string | null },
+  lastPaidDate: Date | null
+): Date | string | null | undefined {
+  if (loan.status === 'Completed') return lastPaidDate;
+  if (loan.status === 'Non-Recoverable') return loan.nonRecoverableAt ?? null;
+  return undefined;
 }
 
 export interface ChitFundForAggregation {
@@ -161,7 +181,10 @@ export function computeExpectedChitContribution(
   return expectedChitContribution;
 }
 
-/** Full aggregations including actuals — for dashboard reuse. */
+/**
+ * Full aggregations including actuals — for dashboard reuse. "Actual" is what was paid towards
+ * the instalments due in the window, whenever it was paid.
+ */
 export function computeAggregations(
   allLoans: LoanForAggregation[],
   allChitFunds: ChitFundForAggregation[],
@@ -171,6 +194,7 @@ export function computeAggregations(
   endDate: Date
 ) {
   let expectedLoanRepayment = 0;
+  let closedLoanShortfall = 0;
   const periodsInRange = new Set<string>();
 
   for (const loan of allLoans) {
@@ -180,14 +204,28 @@ export function computeAggregations(
     const loanTermEnd = new Date(loan.disbursementDate);
     let paymentDate = new Date(loan.disbursementDate);
     let period = 1;
+    const countInstallment = (dueDate: Date, duePeriod: number) => {
+      const key = `${loan.id}-${duePeriod}`;
+      let due = installmentOn(dueDate);
+      if (loan.closedOn !== undefined) {
+        const owed = loan.closedOn !== null && businessDay(dueDate) <= businessDay(loan.closedOn);
+        if (!owed && !repaymentMap.has(key)) return;
+        const paid = repaymentMap.get(key) || 0;
+        // A paid-off Reducing Balance loan has no balance left to price its interest on, so what
+        // was paid is the only record of what was due.
+        if (due <= 0) due = paid;
+        closedLoanShortfall += Math.max(0, due - paid);
+      }
+      expectedLoanRepayment += due;
+      periodsInRange.add(key);
+    };
 
     if (loan.repaymentType === 'Weekly') {
       loanTermEnd.setDate(loanTermEnd.getDate() + (loan.duration || 0) * 7);
       paymentDate.setDate(paymentDate.getDate() + 7);
       while (paymentDate <= endDate && paymentDate <= loanTermEnd) {
         if (paymentDate >= startDate) {
-          expectedLoanRepayment += installmentOn(paymentDate);
-          periodsInRange.add(`${loan.id}-${period}`);
+          countInstallment(paymentDate, period);
         }
         paymentDate.setDate(paymentDate.getDate() + 7);
         period++;
@@ -197,8 +235,7 @@ export function computeAggregations(
       paymentDate.setMonth(paymentDate.getMonth() + 1);
       while (paymentDate <= endDate && paymentDate <= loanTermEnd) {
         if (paymentDate >= startDate) {
-          expectedLoanRepayment += installmentOn(paymentDate);
-          periodsInRange.add(`${loan.id}-${period}`);
+          countInstallment(paymentDate, period);
         }
         paymentDate.setMonth(paymentDate.getMonth() + 1);
         period++;
@@ -248,6 +285,8 @@ export function computeAggregations(
     actualChitContribution,
     totalExpectedAmount: expectedLoanRepayment + expectedChitContribution,
     totalActualAmount: actualLoanRepayment + actualChitContribution,
+    // Unpaid instalments of closed loans: in the expected amount, but no longer listed as pending.
+    closedLoanShortfall,
   };
 }
 

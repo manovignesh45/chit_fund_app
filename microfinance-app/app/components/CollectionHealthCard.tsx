@@ -6,16 +6,17 @@ import { cn } from '@/lib/utils';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ErrorState } from '@/components/kit/error-state';
 import { Money } from '@/components/kit/money';
-import { currentMonthKey, monthRange, parseMonth } from '@/components/kit/period-picker';
+import { monthLabel, monthRange, parseMonth } from '@/components/kit/period-picker';
 import { useAggregations } from '@/lib/query/transactions';
 
 /**
- * This month's collection rate for loans or chit funds: expected vs collected, as a ring.
+ * One month's collection rate for loans or chit funds: expected vs collected, as a ring.
+ * "Collected" is what was paid towards that month's dues, whenever it was paid.
  * Both cards share one request (same key).
  */
-export default function CollectionHealthCard({ business }: { business: 'loan' | 'chit' }) {
+export default function CollectionHealthCard({ business, month: monthKey }: { business: 'loan' | 'chit'; month: string }) {
   const title = business === 'loan' ? 'Loan Collections' : 'Chit Fund Collections';
-  const { year, month } = parseMonth(currentMonthKey())!;
+  const { year, month } = parseMonth(monthKey)!;
   const range = monthRange(year, month);
   const query = useAggregations(range.startDate, range.endDate);
   const data = query.data;
@@ -58,7 +59,10 @@ export default function CollectionHealthCard({ business }: { business: 'loan' | 
   const offset = circumference - (Math.min(Math.max(rate, 0), 100) / 100) * circumference;
 
   return (
-    <section className="rounded-xl border bg-card p-4 text-card-foreground shadow-sm sm:p-6" aria-busy={query.isValidating || undefined}>
+    <section
+      className={cn('rounded-xl border bg-card p-4 text-card-foreground shadow-sm transition-opacity sm:p-6', query.isLoading && 'opacity-60')}
+      aria-busy={query.isValidating || undefined}
+    >
       <h2 className="mb-4 text-center text-base font-semibold text-foreground">{title}</h2>
       <div className="mb-4 flex justify-center">
         <div className="relative inline-flex items-center justify-center">
@@ -85,7 +89,7 @@ export default function CollectionHealthCard({ business }: { business: 'loan' | 
           </div>
         </div>
       </div>
-      <p className="mb-4 text-center text-sm text-muted-foreground">Current month collection status</p>
+      <p className="mb-4 text-center text-sm text-muted-foreground">Dues of {monthLabel(year, month)}, whenever paid</p>
       <dl className="space-y-2 rounded-lg bg-muted p-3 text-sm">
         <div className="flex items-center justify-between">
           <dt className="text-muted-foreground">Expected</dt>

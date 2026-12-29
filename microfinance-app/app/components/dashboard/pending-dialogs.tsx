@@ -23,6 +23,8 @@ export interface PendingDialogProps {
   range: { startDate: string; endDate: string };
   /** e.g. "November 2026" */
   monthLabel: string;
+  /** Unpaid instalments of loans that have since closed: counted for the month, not listed. */
+  closedLoanShortfall?: number;
 }
 
 function PeriodChips({ periods, label }: { periods?: PendingPeriod[]; label: string }) {
@@ -80,7 +82,7 @@ const duesFooter = (close: () => void) => (
   </>
 );
 
-export function PendingLoansDialog({ open, onOpenChange, range, monthLabel }: PendingDialogProps) {
+export function PendingLoansDialog({ open, onOpenChange, range, monthLabel, closedLoanShortfall = 0 }: PendingDialogProps) {
   const query = usePendingLoans(open ? range : null);
   const loans = query.data?.pendingLoans ?? [];
   const total = loans.reduce((sum, loan) => sum + loan.pendingAmount, 0);
@@ -88,10 +90,15 @@ export function PendingLoansDialog({ open, onOpenChange, range, monthLabel }: Pe
   return (
     <ResponsiveDialog open={open} onOpenChange={onOpenChange} size="lg" title={`Pending loan repayments — ${monthLabel}`} description="Installments due this month with an unpaid balance." hideDescription footer={duesFooter(close)}>
       <div className="max-h-[60vh] overflow-y-auto pr-1">
+        {query.data && closedLoanShortfall > 0 ? (
+          <p className="mb-4 rounded-lg border bg-muted/60 p-3 text-sm text-muted-foreground">
+            Not listed: <Money value={closedLoanShortfall} tone="plain" /> of this month’s installments on loans since completed or marked non-recoverable.
+          </p>
+        ) : null}
         {!query.data ? (
           query.error ? <ErrorState compact title="Failed to load pending loans" error={query.error} onRetry={() => void query.mutate()} /> : <Loading />
         ) : loans.length === 0 ? (
-          <EmptyState compact title="No pending loan repayments" description="All loans are up to date for this period." />
+          <EmptyState compact title="No pending loan repayments" description={closedLoanShortfall > 0 ? 'All active loans are up to date for this period.' : 'All loans are up to date for this period.'} />
         ) : (
           <>
             <Totals items={[{ label: 'Pending loans', value: loans.length }, { label: 'Total pending', value: <Money value={total} tone="plain" /> }]} />

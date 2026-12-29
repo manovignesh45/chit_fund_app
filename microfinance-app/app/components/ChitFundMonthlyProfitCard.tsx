@@ -1,19 +1,25 @@
 'use client';
 
 import * as React from 'react';
+import { cn } from '@/lib/utils';
 import { formatMoney, formatMoneyCompact } from '@/lib/format';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ChartCard } from '@/components/kit/chart-card';
 import { ErrorState } from '@/components/kit/error-state';
 import { Money } from '@/components/kit/money';
+import { trailingMonthsLabel } from '@/components/kit/period-picker';
 import { useChitCommission, type CommissionMonth } from '@/lib/query/dashboard';
 import { BarRows } from './dashboard/bar-rows';
 
-/** Commission from completed chit payouts per month (last 6), with the all-time figures. */
-export default function ChitFundMonthlyProfitCard() {
-  const query = useChitCommission(6);
+/**
+ * Commission from completed chit payouts per month, over the 6 months ending with `endMonth`
+ * ("YYYY-MM"; null = the current month). The all-time figures are in ChitFundTotalsCard.
+ */
+export default function ChitFundMonthlyProfitCard({ endMonth = null }: { endMonth?: string | null }) {
+  const query = useChitCommission(6, endMonth);
+  const span = trailingMonthsLabel(6, endMonth);
+  const refreshing = !!query.data && query.isLoading;
   const months = query.data?.months ?? [];
-  const summary = query.data?.summary;
   const max = Math.max(...months.map((d) => Math.abs(d.commission)), 1);
   const total = months.reduce((s, d) => s + d.commission, 0);
   const best = months.reduce((b, d) => (d.commission > (b?.commission ?? 0) ? d : b), null as CommissionMonth | null);
@@ -27,7 +33,10 @@ export default function ChitFundMonthlyProfitCard() {
   }
 
   return (
-    <section className="rounded-xl border bg-card text-card-foreground shadow-sm">
+    <section
+      className={cn('flex flex-col rounded-xl border bg-card text-card-foreground shadow-sm transition-opacity', refreshing && 'opacity-60')}
+      aria-busy={refreshing || undefined}
+    >
       <div className="flex flex-wrap items-start justify-between gap-3 px-4 pt-4 sm:px-6 sm:pt-5">
         <div className="min-w-0 space-y-0.5">
           <h2 className="text-base font-semibold text-foreground">Chit Fund Commission</h2>
@@ -36,9 +45,9 @@ export default function ChitFundMonthlyProfitCard() {
             Member collections fund the rotation. Commission depends on the fixed payout amount; no chit ROI.
           </p>
         </div>
-        <span className="text-xs text-muted-foreground">Last 6 months</span>
+        <span className="text-xs text-muted-foreground">{span}</span>
       </div>
-      <div className="px-4 pt-4 sm:px-6">
+      <div className="px-4 py-4 sm:px-6">
         {query.data === undefined ? (
           <div className="space-y-3">
             {Array.from({ length: 6 }, (_, i) => (
@@ -46,7 +55,7 @@ export default function ChitFundMonthlyProfitCard() {
             ))}
           </div>
         ) : months.every((d) => d.auctionCount === 0) ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">No completed payouts in the last 6 months</p>
+          <p className="py-6 text-center text-sm text-muted-foreground">{endMonth ? `No completed payouts in the ${span}` : 'No completed payouts in the last 6 months'}</p>
         ) : (
           <BarRows
             max={max}
@@ -63,29 +72,7 @@ export default function ChitFundMonthlyProfitCard() {
           />
         )}
       </div>
-      {summary ? (
-        <dl className="mx-4 mt-5 space-y-2 border-t pt-4 text-sm sm:mx-6">
-          {(
-            [
-              ['All-time payout commission', <Money key="a" value={summary.commission} tone="plain" />],
-              ['Expected remaining commission', summary.expectedRemainingCommission === null ? 'Unavailable' : <Money key="b" value={summary.expectedRemainingCommission} tone="plain" />],
-              ['Member collections received', <Money key="c" value={summary.collections} tone="plain" />],
-              ['Payouts completed', <Money key="d" value={summary.payouts} tone="plain" />],
-              ['Collections less payouts', <Money key="e" value={summary.collectionPayoutBalance} tone="auto" />],
-            ] as const
-          ).map(([label, value]) => (
-            <div key={label} className="flex justify-between gap-3">
-              <dt className="text-muted-foreground">{label}</dt>
-              <dd className="font-medium text-foreground">{value}</dd>
-            </div>
-          ))}
-        </dl>
-      ) : null}
-      <p className="mx-4 mt-3 text-xs text-muted-foreground sm:mx-6">
-        Remaining commission is projected from recorded fixed schedules, assuming one payout per member not yet paid out.
-        Collections less payouts is a cash movement balance, not additional profit or cash available for loans.
-      </p>
-      <div className="mx-4 mt-4 flex flex-wrap items-center justify-between gap-2 border-t py-4 sm:mx-6">
+      <div className="mx-4 mt-auto flex flex-wrap items-center justify-between gap-2 border-t py-4 sm:mx-6">
         <div>
           <p className="text-xs text-muted-foreground">6-month total commission</p>
           <p className="text-base font-semibold text-foreground">
