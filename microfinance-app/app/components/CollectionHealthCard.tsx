@@ -1,25 +1,34 @@
 'use client';
 
 import * as React from 'react';
+import dynamic from 'next/dynamic';
 import { AlertTriangle, CheckCircle2, Clock } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ErrorState } from '@/components/kit/error-state';
 import { Money } from '@/components/kit/money';
 import { monthLabel, monthRange, parseMonth } from '@/components/kit/period-picker';
 import { useAggregations } from '@/lib/query/transactions';
 
+const PendingLoansDialog = dynamic(() => import('./dashboard/pending-dialogs').then((m) => m.PendingLoansDialog), { ssr: false });
+const PendingChitsDialog = dynamic(() => import('./dashboard/pending-dialogs').then((m) => m.PendingChitsDialog), { ssr: false });
+
 /**
  * One month's collection rate for loans or chit funds: expected vs collected, as a ring.
  * "Collected" is what was paid towards that month's dues, whenever it was paid.
- * Both cards share one request (same key).
+ * Both cards share one request (same key). The month's pending members open in a dialog.
  */
 export default function CollectionHealthCard({ business, month: monthKey }: { business: 'loan' | 'chit'; month: string }) {
   const title = business === 'loan' ? 'Loan Collections' : 'Chit Fund Collections';
   const { year, month } = parseMonth(monthKey)!;
   const range = monthRange(year, month);
+  const label = monthLabel(year, month);
+  const PendingDialog = business === 'loan' ? PendingLoansDialog : PendingChitsDialog;
   const query = useAggregations(range.startDate, range.endDate);
   const data = query.data;
+  const [open, setOpen] = React.useState(false);
+  const [mounted, setMounted] = React.useState(false);
 
   if (!data) {
     return (
@@ -89,7 +98,7 @@ export default function CollectionHealthCard({ business, month: monthKey }: { bu
           </div>
         </div>
       </div>
-      <p className="mb-4 text-center text-sm text-muted-foreground">Dues of {monthLabel(year, month)}, whenever paid</p>
+      <p className="mb-4 text-center text-sm text-muted-foreground">Dues of {label}, whenever paid</p>
       <dl className="space-y-2 rounded-lg bg-muted p-3 text-sm">
         <div className="flex items-center justify-between">
           <dt className="text-muted-foreground">Expected</dt>
@@ -108,6 +117,31 @@ export default function CollectionHealthCard({ business, month: monthKey }: { bu
         <status.Icon aria-hidden="true" className="h-3.5 w-3.5" />
         {status.label}
       </p>
+      {/* Not tied to the Pending figure: another member's extra payment can bring it to zero. */}
+      {expected > 0 ? (
+        <div className="mt-3 flex justify-center">
+          <Button
+            variant="outline"
+            size="sm"
+            aria-label={`View pending ${business === 'loan' ? 'loan' : 'chit fund'} members for ${label}`}
+            onClick={() => {
+              setMounted(true);
+              setOpen(true);
+            }}
+          >
+            View pending members
+          </Button>
+        </div>
+      ) : null}
+      {mounted ? (
+        <PendingDialog
+          open={open}
+          onOpenChange={setOpen}
+          range={range}
+          monthLabel={label}
+          closedShortfall={business === 'loan' ? data.closedLoanShortfall : data.closedChitShortfall}
+        />
+      ) : null}
     </section>
   );
 }

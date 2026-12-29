@@ -112,6 +112,8 @@ export interface Aggregations {
   totalActualAmount: number;
   /** Unpaid instalments of loans since completed or marked non-recoverable (in the expected amount). */
   closedLoanShortfall?: number;
+  /** Unpaid contributions of chit funds since completed (in the expected amount). */
+  closedChitShortfall?: number;
 }
 
 export interface AggregationMonth extends Aggregations {

@@ -12,7 +12,7 @@ const { trailingMonths, parseEndMonth } = require('../lib/monthWindow');
 const { calculateChitCommissionTrends } = require('../lib/chitCommission');
 
 const day = (iso) => new Date(`${iso}T00:00:00.000Z`);
-let db = { loans: [], repayments: [] };
+let db = { loans: [], repayments: [], funds: [], contributions: [] };
 let GET;
 const originalLoad = Module._load;
 try {
@@ -24,8 +24,8 @@ try {
         return db.loans.filter((l) => where.status.in.includes(l.status) && l.disbursementDate <= where.disbursementDate.lte);
       } },
       repayment: { findMany: async ({ where }) => db.repayments.filter((r) => where.loanId.in.includes(r.loanId)) },
-      chitFund: { findMany: async () => [] },
-      contribution: { findMany: async () => [] },
+      chitFund: { findMany: async () => db.funds ?? [] },
+      contribution: { findMany: async () => db.contributions ?? [] },
     } };
     return originalLoad.call(this, request, parent, isMain);
   };
@@ -103,6 +103,14 @@ test('the 6-month trend ends with endMonth and agrees with the single months', a
   for (const [m, last] of [[2, 28], [3, 31], [4, 30], [5, 31], [6, 30], [7, 31]]) single.push(figures(await month(m, last)));
   assert.deepEqual(months.map(figures), single);
   for (const bad of ['2026-13', '2026-7', 'abc']) assert.equal((await get(`months=6&endMonth=${bad}`)).status, 400);
+});
+
+test('unpaid contributions of a completed fund are reported apart from an active one', async () => {
+  const fund = (id, status) => ({ id, status, startDate: day('2026-02-05'), duration: 5, monthlyContribution: 500, firstMonthContribution: null, members: [{ id: 1 }, { id: 2 }] });
+  db = { loans: [], repayments: [], funds: [fund(1, 'Active'), fund(2, 'Completed')],
+    contributions: [{ chitFundId: 1, month: 2, amount: 500 }, { chitFundId: 2, month: 2, amount: 800 }] };
+  const march = await month(3, 31);
+  assert.deepEqual([march.expectedChitContribution, march.actualChitContribution, march.closedChitShortfall], [2000, 1300, 200]);
 });
 
 test('month windows cross years and mark only the real current month', () => {

@@ -197,8 +197,11 @@ export function useAggregationMonths(months: number, endMonth: string | null = n
   return useSWR<{ months: AggregationMonth[] }>(transactionKeys.aggregationMonths(months, endMonth));
 }
 
+/** A pending list belongs to one month: never show another month's while it loads. */
+const ONE_MONTH = { keepPreviousData: false };
+
 export function usePendingLoans(range: { startDate: string; endDate: string } | null) {
-  return useSWR<{ pendingLoans: PendingLoan[] }>(range ? transactionKeys.pendingLoans(range.startDate, range.endDate) : null);
+  return useSWR<{ pendingLoans: PendingLoan[] }>(range ? transactionKeys.pendingLoans(range.startDate, range.endDate) : null, ONE_MONTH);
 }
 
 /**
@@ -212,7 +215,7 @@ export function useUnclassifiedEntries(enabled = true, includeClassified = false
 }
 
 export function usePendingChits(range: { startDate: string; endDate: string } | null) {
-  return useSWR<{ pendingChitFunds: PendingChitFund[] }>(range ? transactionKeys.pendingChits(range.startDate, range.endDate) : null);
+  return useSWR<{ pendingChitFunds: PendingChitFund[] }>(range ? transactionKeys.pendingChits(range.startDate, range.endDate) : null, ONE_MONTH);
 }
 
 // ─────────────────────────────────────────────────────────────── writes
