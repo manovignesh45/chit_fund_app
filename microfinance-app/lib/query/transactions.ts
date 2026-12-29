@@ -171,7 +171,9 @@ export const transactionKeys = {
   summary: (params?: QueryParams): QueryKey => queryKeys.action(TRANSACTIONS, 'summary', null, params ?? {}),
   aggregations: (startDate: string, endDate: string): QueryKey =>
     queryKeys.action(TRANSACTIONS, 'aggregations', null, { startDate, endDate }),
-  aggregationMonths: (months: number): QueryKey => queryKeys.action(TRANSACTIONS, 'aggregations', null, { months }),
+  /** `endMonth` ("YYYY-MM") is the window's last month; null = the current month. */
+  aggregationMonths: (months: number, endMonth: string | null = null): QueryKey =>
+    queryKeys.action(TRANSACTIONS, 'aggregations', null, { months, endMonth }),
   pendingLoans: (startDate: string, endDate: string): QueryKey =>
     queryKeys.action(TRANSACTIONS, 'pending-loans', null, { startDate, endDate }),
   pendingChits: (startDate: string, endDate: string): QueryKey =>
@@ -191,8 +193,8 @@ export function useAggregations(startDate: string | null, endDate: string | null
   return useSWR<Aggregations>(startDate && endDate ? transactionKeys.aggregations(startDate, endDate) : null);
 }
 
-export function useAggregationMonths(months: number, enabled = true) {
-  return useSWR<{ months: AggregationMonth[] }>(enabled ? transactionKeys.aggregationMonths(months) : null);
+export function useAggregationMonths(months: number, endMonth: string | null = null) {
+  return useSWR<{ months: AggregationMonth[] }>(transactionKeys.aggregationMonths(months, endMonth));
 }
 
 export function usePendingLoans(range: { startDate: string; endDate: string } | null) {

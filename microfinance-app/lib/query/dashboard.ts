@@ -110,6 +110,8 @@ export interface Aggregations {
   actualChitContribution: number;
   totalExpectedAmount: number;
   totalActualAmount: number;
+  /** Unpaid instalments of loans since completed or marked non-recoverable (in the expected amount). */
+  closedLoanShortfall?: number;
 }
 
 export interface AggregationMonth extends Aggregations {
@@ -202,7 +204,9 @@ export const dashboardKeys = {
 };
 
 export const trendKeys = {
-  commission: (months: number): QueryKey => queryKeys.action(TRENDS, 'commission', null, { months }),
+  /** `endMonth` ("YYYY-MM") is the window's last month; null = the current month. */
+  commission: (months: number, endMonth: string | null = null): QueryKey =>
+    queryKeys.action(TRENDS, 'commission', null, { months, endMonth }),
   financialData: (duration: TrendDuration): QueryKey =>
     queryKeys.action(TRENDS, 'financial-data', null, { duration, limit: TREND_LIMITS[duration] }),
 };
@@ -233,8 +237,8 @@ export function useDuesSoon(enabled = true) {
   return useSWR<{ summary: DuesSummary; accounts?: { maxDaysOverdue?: number }[] }>(enabled ? dashboardKeys.duesSoon() : null);
 }
 
-export function useChitCommission(months: number, enabled = true) {
-  return useSWR<CommissionTrends>(enabled ? trendKeys.commission(months) : null);
+export function useChitCommission(months: number, endMonth: string | null = null) {
+  return useSWR<CommissionTrends>(trendKeys.commission(months, endMonth));
 }
 
 export function useFinancialData(duration: TrendDuration | null) {

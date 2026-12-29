@@ -4,7 +4,7 @@
  * Period pickers (Report template, list date filters).
  *
  *   <DateRangePicker from={from} to={to} onChange={(from, to) => list.setParams({ from, to })} />
- *   <MonthPicker value={month} onChange={setMonth} />
+ *   <MonthPicker value={month} onChange={setMonth} maxMonth={currentMonthKey()} />
  *   <SegmentedControl value={period} onChange={setPeriod} options={[…]} aria-label="Period" />
  *
  * Values are plain "YYYY-MM-DD" (or "YYYY-MM" for months) so pages can keep them in the URL
@@ -158,6 +158,12 @@ export const monthLabel = (year: number, month: number) => `${MONTH_NAMES[month 
 /** First and last day of a month as "YYYY-MM-DD". */
 export const monthRange = (year: number, month: number) => ({ startDate: isoDay(year, month - 1, 1), endDate: isoDay(year, month, 0) });
 
+/** "Last 6 months", or "6 months to Sep 2026" when the window ends before the current month. */
+export function trailingMonthsLabel(count: number, endMonth: string | null): string {
+  const end = parseMonth(endMonth);
+  return end ? `${count} months to ${MONTH_NAMES[end.month - 1].slice(0, 3)} ${end.year}` : `Last ${count} months`;
+}
+
 export function shiftMonth(value: string, delta: number): string {
   const parsed = parseMonth(value) ?? parseMonth(currentMonthKey())!;
   const date = new Date(parsed.year, parsed.month - 1 + delta, 1);
@@ -171,14 +177,19 @@ export interface MonthPickerProps {
   /** Year range of the year select (always includes the selected year). */
   minYear?: number;
   maxYear?: number;
+  /** Last month that can be picked ("YYYY-MM"), e.g. the current month for history. */
+  maxMonth?: string;
   className?: string;
 }
 
 /** Previous / month select / year select / next. */
-export function MonthPicker({ value, onChange, minYear = 2021, maxYear = 2040, className }: MonthPickerProps) {
+export function MonthPicker({ value, onChange, minYear = 2021, maxYear = 2040, maxMonth, className }: MonthPickerProps) {
   const parsed = parseMonth(value) ?? parseMonth(currentMonthKey())!;
   const from = Math.min(minYear, parsed.year);
-  const to = Math.max(maxYear, parsed.year);
+  const max = parseMonth(maxMonth);
+  const to = Math.max(max ? max.year : maxYear, parsed.year);
+  // "YYYY-MM" compares in calendar order.
+  const pick = (next: string) => onChange(max && next > maxMonth! ? maxMonth! : next);
   const years = Array.from({ length: to - from + 1 }, (_, i) => String(from + i));
   return (
     <div className={cn('flex items-center gap-1.5', className)} role="group" aria-label="Month">
@@ -189,17 +200,17 @@ export function MonthPicker({ value, onChange, minYear = 2021, maxYear = 2040, c
         aria-label="Month"
         className="w-[8.5rem]"
         value={String(parsed.month)}
-        onValueChange={(m) => onChange(monthKey(parsed.year, Number(m)))}
-        options={MONTH_NAMES.map((name, i) => ({ value: String(i + 1), label: name }))}
+        onValueChange={(m) => pick(monthKey(parsed.year, Number(m)))}
+        options={MONTH_NAMES.map((name, i) => ({ value: String(i + 1), label: name, disabled: !!max && monthKey(parsed.year, i + 1) > maxMonth! }))}
       />
       <NativeSelect
         aria-label="Year"
         className="w-[6rem]"
         value={String(parsed.year)}
-        onValueChange={(y) => onChange(monthKey(Number(y), parsed.month))}
+        onValueChange={(y) => pick(monthKey(Number(y), parsed.month))}
         options={years.map((y) => ({ value: y, label: y }))}
       />
-      <Button type="button" variant="outline" size="icon" aria-label="Next month" onClick={() => onChange(shiftMonth(value, 1))}>
+      <Button type="button" variant="outline" size="icon" aria-label="Next month" disabled={!!max && value >= maxMonth!} onClick={() => pick(shiftMonth(value, 1))}>
         <ChevronRight aria-hidden="true" />
       </Button>
     </div>

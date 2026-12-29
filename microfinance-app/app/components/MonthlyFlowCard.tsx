@@ -1,16 +1,21 @@
 'use client';
 
 import * as React from 'react';
+import { cn } from '@/lib/utils';
 import { formatMoney, formatMoneyCompact } from '@/lib/format';
 import { Skeleton } from '@/components/ui/skeleton';
 import { ChartCard } from '@/components/kit/chart-card';
 import { ErrorState } from '@/components/kit/error-state';
+import { trailingMonthsLabel } from '@/components/kit/period-picker';
 import { useAggregationMonths } from '@/lib/query/transactions';
 import { BarRows } from './dashboard/bar-rows';
 
-/** Loan EMIs and chit contributions collected per month (last 6 months). */
-export default function MonthlyFlowCard() {
-  const query = useAggregationMonths(6);
+/**
+ * Loan EMIs and chit contributions collected for each month's dues, over the 6 months ending
+ * with `endMonth` ("YYYY-MM"; null = the current month).
+ */
+export default function MonthlyFlowCard({ endMonth = null }: { endMonth?: string | null }) {
+  const query = useAggregationMonths(6, endMonth);
   const months = (query.data?.months ?? []).map((m) => ({
     label: m.label,
     loanInflow: m.actualLoanRepayment ?? 0,
@@ -25,13 +30,15 @@ export default function MonthlyFlowCard() {
   return (
     <ChartCard
       title="Monthly Inflow Trend"
-      description="Cash collections: loan repayments include principal; chit contributions are member funds."
-      actions={<span className="text-xs text-muted-foreground">Last 6 months</span>}
+      description="Collected for the dues of each month, whenever paid. Loan repayments include principal; chit contributions are member funds."
+      actions={<span className="text-xs text-muted-foreground">{trailingMonthsLabel(6, endMonth)}</span>}
       legend={[
         { label: 'Loan EMIs', slot: 1 },
         { label: 'Chit contributions', slot: 2 },
       ]}
       height={230}
+      aria-busy={(query.data && query.isLoading) || undefined}
+      className={cn('transition-opacity', query.data && query.isLoading && 'opacity-60')}
       tableNote={
         grand > 0 ? (
           <span className="tabular-nums">

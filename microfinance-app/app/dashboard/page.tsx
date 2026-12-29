@@ -28,6 +28,7 @@ import {
 
 import { cn } from '@/lib/utils';
 import { loadDashboardCache, saveDashboardCache } from '@/lib/dashboardCache';
+import { useUrlState } from '@/lib/list/useUrlState';
 import { prefetchQuery } from '@/lib/query/prefetch';
 import {
   dashboardKeys,
@@ -46,6 +47,7 @@ import { ErrorState } from '@/components/kit/error-state';
 import { Money } from '@/components/kit/money';
 import { PageContainer } from '@/components/kit/page-container';
 import { iconOnPhone, PageHeader } from '@/components/kit/page-header';
+import { currentMonthKey, MonthPicker, parseMonth } from '@/components/kit/period-picker';
 import { SectionCard } from '@/components/kit/section-card';
 import { StatCard } from '@/components/kit/stat-card';
 import { StatusBadge } from '@/components/kit/status-badge';
@@ -62,6 +64,7 @@ import MonthlyFlowCard from '../components/MonthlyFlowCard';
 import YieldMetricsCard from '../components/YieldMetricsCard';
 import LoanProfitCard from '../components/LoanProfitCard';
 import ChitFundMonthlyProfitCard from '../components/ChitFundMonthlyProfitCard';
+import ChitFundTotalsCard from '../components/ChitFundTotalsCard';
 import AmountFlowTallyCard from '../components/AmountFlowTallyCard';
 
 // A document load of /dashboard starts its four requests while the page's code is still
@@ -369,24 +372,38 @@ function PartnerBalances({ className }: { className?: string }) {
 
 // ─────────────────────────────────────────────────────────────── trends
 
+/**
+ * The month (`?month=YYYY-MM`, shared with the Monthly collections tab; default this month)
+ * drives the monthly cards; the all-time cards below do not depend on it.
+ */
 function TrendsPanel({ data }: { data: DashboardData }) {
   const loanOutstanding = data.outsideAmountBreakdown.loanRemainingAmount;
+  const url = useUrlState({ month: '' });
+  const current = currentMonthKey();
+  // Monthly collections can be on a future month; there is no history there, so show this month.
+  const past = parseMonth(url.values.month) && url.values.month < current ? url.values.month : null;
+  const month = past ?? current;
   return (
     <div className="space-y-8">
-      <section aria-labelledby="chit-trends-title" className="space-y-4">
-        <div>
-          <h2 id="chit-trends-title" className="text-lg font-semibold text-foreground">Chit Fund</h2>
-          <p className="text-sm text-muted-foreground">Member-funded rotation. Earnings come from payout commission.</p>
+      <section aria-labelledby="monthly-trends-title" className="space-y-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 id="monthly-trends-title" className="text-lg font-semibold text-foreground">Monthly trends</h2>
+            <p className="text-sm text-muted-foreground">Collections for the month, and the 6 months ending with it.</p>
+          </div>
+          <MonthPicker value={month} maxMonth={current} onChange={(next) => url.set({ month: next === current ? null : next })} />
         </div>
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          <ChitFundMonthlyProfitCard />
-          <CollectionHealthCard business="chit" />
+          <CollectionHealthCard business="chit" month={month} />
+          <CollectionHealthCard business="loan" month={month} />
+          <ChitFundMonthlyProfitCard endMonth={past} />
+          <MonthlyFlowCard endMonth={past} />
         </div>
       </section>
-      <section aria-labelledby="loan-trends-title" className="space-y-4">
+      <section aria-labelledby="all-time-trends-title" className="space-y-4">
         <div>
-          <h2 id="loan-trends-title" className="text-lg font-semibold text-foreground">Loans</h2>
-          <p className="text-sm text-muted-foreground">Invested capital earns interest and document charges.</p>
+          <h2 id="all-time-trends-title" className="text-lg font-semibold text-foreground">All-time</h2>
+          <p className="text-sm text-muted-foreground">Totals to date. These do not change with the month above.</p>
         </div>
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <LoanProfitCard
@@ -397,19 +414,10 @@ function TrendsPanel({ data }: { data: DashboardData }) {
             interestIncome={data.loanInterestIncome}
             documentCharges={data.loanDocumentCharges}
           />
-          <CollectionHealthCard business="loan" />
+          <ChitFundTotalsCard />
           <BusinessROICard loanProfit={data.loanProfit} investedAmount={data.investedAmount || 0} />
           <CapitalUtilizationCard loanOutstanding={loanOutstanding} investedAmount={data.investedAmount || 0} />
-        </div>
-      </section>
-      <section aria-labelledby="business-trends-title" className="space-y-4">
-        <div>
-          <h2 id="business-trends-title" className="text-lg font-semibold text-foreground">Business &amp; Capital</h2>
-          <p className="text-sm text-muted-foreground">Combined earnings, with member collections kept separate from income.</p>
-        </div>
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <YieldMetricsCard loanProfit={data.loanProfit} chitFundProfit={data.chitFundProfit} investedAmount={data.investedAmount || 0} />
-          <MonthlyFlowCard />
         </div>
       </section>
     </div>

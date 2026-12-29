@@ -1,4 +1,5 @@
 import { getChitExpectedContribution } from './duesTracker';
+import { trailingMonths } from './monthWindow';
 
 /**
  * Commission is locked in when a member takes the payout: the winner pays the full
@@ -175,18 +176,18 @@ function projectRemainingPayouts(fund: CommissionTrendFund, counted: CommissionT
   return amounts;
 }
 
-export function calculateChitCommissionTrends(funds: CommissionTrendFund[], monthCount: number, now = new Date()) {
-  const months = Array.from({ length: monthCount }, (_, index) => {
-    const date = new Date(now.getFullYear(), now.getMonth() - monthCount + 1 + index, 1);
-    return {
-      key: `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`,
-      year: date.getFullYear(), month: date.getMonth() + 1,
-      label: index === monthCount - 1 ? 'This month' : date.toLocaleString('en-IN', {
-        month: 'short', ...(date.getFullYear() !== now.getFullYear() ? { year: '2-digit' } : {}),
-      }),
-      commission: 0, auctionCount: 0,
-    };
-  });
+/**
+ * Commission per month for the `monthCount` months ending with `endMonth` ("YYYY-MM", default
+ * the current month). The summary is all-time and does not depend on the window.
+ */
+export function calculateChitCommissionTrends(funds: CommissionTrendFund[], monthCount: number, now = new Date(), endMonth?: string | null) {
+  const months = trailingMonths(monthCount, endMonth, now).map(({ key, year, month, start, isCurrent }) => ({
+    key, year, month,
+    label: isCurrent ? 'This month' : start.toLocaleString('en-IN', {
+      month: 'short', ...(year !== now.getFullYear() ? { year: '2-digit' } : {}),
+    }),
+    commission: 0, auctionCount: 0,
+  }));
   let commission = 0;
   let collections = 0;
   let payouts = 0;
