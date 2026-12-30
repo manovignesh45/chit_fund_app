@@ -153,36 +153,6 @@ export async function ensurePartnerLoginUsers(ctx: AuditContext): Promise<{
   return { primaryAdminId: primaryAdmin.id, created, existing, failed };
 }
 
-/** The login of an active partner of the primary admin (partner-login action). */
-export async function findPartnerLoginUser(partnerId: number) {
-  const primaryAdmin = await getPrimaryAdmin();
-  if (!primaryAdmin) return null;
-
-  return prisma.user.findFirst({
-    where: {
-      partnerId,
-      dataOwnerId: primaryAdmin.id,
-      role: 'partner',
-      partner: { isActive: true, createdById: primaryAdmin.id },
-    },
-    include: { partner: true },
-  });
-}
-
-export async function getLoginPartners() {
-  const primaryAdmin = await getPrimaryAdmin();
-  if (!primaryAdmin) {
-    return [];
-  }
-
-  return prisma.partner.findMany({
-    where: { createdById: primaryAdmin.id, isActive: true },
-    orderBy: { name: 'asc' },
-    // Public (no session): only what a sign-in picker needs.
-    select: { id: true, name: true },
-  });
-}
-
 const loginUserInclude = { partner: { select: { id: true, name: true, isActive: true } } } as const;
 
 export async function findUserByEmailOrUsername(identifier: string) {

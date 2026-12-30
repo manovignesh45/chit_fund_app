@@ -13,7 +13,7 @@ Set these as **runtime** environment variables. Nothing is baked into the image,
 | Variable | Notes |
 |---|---|
 | `DATABASE_URL` | Postgres URL. Use a direct (non-pooler) host. `migrate deploy` takes an advisory lock, which a PgBouncer transaction pooler such as Neon's `-pooler` host does not support. |
-| `JWT_SECRET` | Long random string. Changing it signs everyone out. |
+| `JWT_SECRET` | Long random string. Changing it signs everyone out and breaks the superadmin's two-step login: run `turn-off-two-step` (below) afterwards and set it up again. |
 | `INTERNAL_API_KEY` | Long random string, used by the scheduled jobs. |
 | `ADMIN_EMAIL` | Address that receives reports. |
 | `APP_URL` | Optional. The site's address (e.g. `https://app.example.com`), used in the links mailed to partners. Without it, the address the admin is using is taken. |
@@ -34,11 +34,16 @@ has no page or API for either. Open the app's Docker Terminal in Dokploy (workin
 ```sh
 node node_modules/jiti/lib/jiti-cli.mjs maintenance/scripts/superadmin.ts create          # new database only
 node node_modules/jiti/lib/jiti-cli.mjs maintenance/scripts/superadmin.ts reset-password
+node node_modules/jiti/lib/jiti-cli.mjs maintenance/scripts/superadmin.ts turn-off-two-step   # lost phone, new phone
 ```
+
+From the server's own shell, put `docker exec -it <container>` in front (`-it` is needed).
 
 The script asks for the password without showing it (at least 12 characters). It does not accept one
 as an argument or environment variable. A reset signs the superadmin out on every device. If more
 than one account has the superadmin role, `reset-password` lists them: check that you know each one.
+The superadmin turns two-step login on in Settings; it can only be turned off with this script, which
+also signs them out everywhere. `reset-password` leaves it on.
 Anyone who can open this terminal can do this, so protect the Dokploy login accordingly.
 
 Partner logins are managed by the superadmin on the Users page: the partner confirms their email

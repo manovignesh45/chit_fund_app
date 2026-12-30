@@ -5,14 +5,20 @@ import { SignJWT, jwtVerify } from 'jose';
 import { isPrimaryAdmin, getActorUserId, getAuthPayload, getCurrentUserId, forgetSession } from '../../../lib/auth';
 import { accountLinkUrl, consumeLink, createLink, findLink, isEmailAddress, LINK_HOURS, normaliseEmail } from '../../../lib/accountLinks';
 import { emailTemplates, sendEmail } from '../../../lib/emailConfig';
-import { ensurePartnerLoginUsers, findPartnerLoginUser, getLoginPartners, findUserByEmailOrUsername, unusablePasswordHash } from '../../../lib/partnerLogins';
+import { accountKey, attemptKey, beginAttempt, clearAttempts, createDevice, DEVICE_COOKIE } from '../../../lib/loginThrottle';
+import {
+  challengeUserId, CHALLENGE_COOKIE, CHALLENGE_SECONDS, createChallenge, createTrustedDevice, enableTwoStep,
+  isChallengeFor, isTrustedDevice, startTwoStep, TRUSTED_COOKIE, TRUSTED_DAYS, redeemTwoStepCode,
+} from '../../../lib/twoStep';
+import { ensurePartnerLoginUsers, findUserByEmailOrUsername, unusablePasswordHash } from '../../../lib/partnerLogins';
 import { auditContext, type AuditContext } from '../../../lib/audit/context';
 import { requireDeleteReason } from '../../../lib/audit/reason';
 import { withAudit, recordEvent } from '../../../lib/audit/withAudit';
 
 // Every failed sign-in (no such account, a role that may not sign in, an inactive partner,
-// a wrong password) gets this same 401, so the response does not reveal which accounts exist.
-const INVALID_CREDENTIALS = 'Invalid credentials';
+// a wrong password, an account paused after too many of those) gets this same 401, so the
+// response does not reveal which accounts exist or are paused.
+const INVALID_CREDENTIALS = 'Wrong username or password. After several wrong tries, sign-in is paused for up to 15 minutes, even with the right password.';
 
 // bcrypt hash (cost 10, like real passwords) of a random value nobody knows. When no account
 // matches, the password is compared against this, so that case takes as long as a wrong password.
@@ -114,6 +120,25 @@ async function createAuthSession(user: SessionUser) {
     partner: user.partner ?? null,
   });
   await setAuthCookie(response, user);
+  return response;
+}
+
+/** A cookie only the sign-in requests need. */
+const LOGIN_COOKIE = { ...AUTH_COOKIE, path: '/api/user' } as const;
+
+/** Every check has passed: records the sign-in and starts the session. */
+async function completeSignIn(req: NextRequest, user: SessionUser, details: Record<string, unknown> = {}) {
+  await recordEvent(await loginAuditContext(req, 'auth.login', user, true), 'auth.login', {
+    email: user.email,
+    role: user.role,
+    ...details,
+  });
+  const response = await createAuthSession({
+    ...user,
+    partner: user.partner ? { id: user.partner.id, name: user.partner.name } : null,
+  });
+  // Kept after signing out; replaced at each sign-in.
+  response.cookies.set({ ...LOGIN_COOKIE, name: DEVICE_COOKIE, value: createDevice(user.id), maxAge: 60 * 60 * 24 * 180 });
   return response;
 }
 
@@ -219,35 +244,42 @@ const handlers = {
       const user = await findUserByEmailOrUsername(identifier);
 
       // Always run bcrypt, so an unknown account takes as long as a wrong password.
+      // An attempt during a pause does the same work, then is refused.
+      const key = user ? attemptKey(user.id, req.cookies.get(DEVICE_COOKIE)?.value) : null;
+      const paused = !!key && !beginAttempt(key);
       const passwordMatch = await compare(password, user?.password ?? DUMMY_PASSWORD_HASH);
 
       const roleAllowed = user?.role === 'admin' || user?.role === 'partner';
       // A deactivated partner's login no longer works.
       const inactivePartner = user?.role === 'partner' && !!user.partner && !user.partner.isActive;
 
-      if (!user || !roleAllowed || inactivePartner || !passwordMatch) {
+      if (!user || !key || paused || !roleAllowed || inactivePartner || !passwordMatch) {
         // Awaited on every failure path alike (one INSERT), so timing does not depend on why.
         const reason = !user
           ? 'unknown-user'
-          : !passwordMatch
-            ? 'bad-password'
-            : !roleAllowed
-              ? 'role-not-allowed'
-              : 'inactive-partner';
+          : paused
+            ? 'too-many-attempts'
+            : !passwordMatch
+              ? 'bad-password'
+              : !roleAllowed
+                ? 'role-not-allowed'
+                : 'inactive-partner';
         await recordEvent(await loginAuditContext(req, 'auth.login.failed', user, false), 'auth.login.failed',
           failedLoginDetails(user, reason));
         return invalidCredentials();
       }
 
-      await recordEvent(await loginAuditContext(req, 'auth.login', user, true), 'auth.login', {
-        email: user.email,
-        role: user.role,
-      });
+      clearAttempts(key);
+      // The password alone is not enough where two-step login is on, unless this browser entered
+      // a code in the last TRUSTED_DAYS days. No session yet: only leave to enter a code.
+      const twoStep = await prisma.twoStep.findUnique({ where: { userId: user.id }, select: { enabledAt: true } });
+      if (twoStep?.enabledAt && !isTrustedDevice(req.cookies.get(TRUSTED_COOKIE)?.value, user, twoStep.enabledAt)) {
+        const response = NextResponse.json({ twoStepRequired: true });
+        response.cookies.set({ ...LOGIN_COOKIE, name: CHALLENGE_COOKIE, value: createChallenge(user, twoStep.enabledAt), maxAge: CHALLENGE_SECONDS });
+        return response;
+      }
 
-      return createAuthSession({
-        ...user,
-        partner: user.partner ? { id: user.partner.id, name: user.partner.name } : null,
-      });
+      return await completeSignIn(req, user);
     } catch (error: any) {
       console.error('Login error:', error);
       return NextResponse.json(
@@ -257,55 +289,112 @@ const handlers = {
     }
   },
 
-  // Partner-specific login (select partner + password)
-  async partnerLogin(req: NextRequest) {
+  // Second step of signing in: a code from the authenticator app, or a backup code
+  async twoStepLogin(req: NextRequest) {
     try {
       const body = await req.json().catch(() => null);
-      const partnerId = parseInt(body?.partnerId);
-      const password = body?.password;
-
-      if (!body?.partnerId || typeof password !== 'string' || !password) {
-        return NextResponse.json(
-          { error: 'Partner and password are required' },
-          { status: 400 }
-        );
+      const code = typeof body?.code === 'string' ? body.code.slice(0, 40) : '';
+      const challenge = req.cookies.get(CHALLENGE_COOKIE)?.value;
+      const userId = challengeUserId(challenge);
+      const user = userId
+        ? await prisma.user.findUnique({ where: { id: userId }, include: { twoStep: true, partner: { select: { id: true, name: true, isActive: true } } } })
+        : null;
+      const enabledAt = user?.twoStep?.enabledAt;
+      if (!user || !enabledAt || !isChallengeFor(challenge, user, enabledAt) || (user.role === 'partner' && user.partner?.isActive === false)) {
+        return NextResponse.json({ error: 'This took too long. Enter your password again.', restart: true }, { status: 401 });
       }
 
-      // Only active partners of the primary admin have a usable login (findPartnerLoginUser).
-      const user = Number.isFinite(partnerId) ? await findPartnerLoginUser(partnerId) : null;
-      const passwordMatch = await compare(password, user?.password ?? DUMMY_PASSWORD_HASH);
-      if (!user || !passwordMatch) {
-        await recordEvent(await loginAuditContext(req, 'auth.partner-login.failed', user, false), 'auth.partner-login.failed',
-          failedLoginDetails(user, !user ? 'unknown-user' : 'bad-password'));
-        return invalidCredentials();
+      // Codes have their own count, so guessing one is as limited as guessing a password.
+      const key = `two-step:${attemptKey(user.id, req.cookies.get(DEVICE_COOKIE)?.value)}`;
+      const paused = !beginAttempt(key);
+      const used = paused ? null : await redeemTwoStepCode(user.id, code);
+      if (!used) {
+        await recordEvent(await loginAuditContext(req, 'auth.login.failed', user, false), 'auth.login.failed',
+          failedLoginDetails(user, paused ? 'too-many-wrong-codes' : 'wrong-two-step-code'));
+        return paused
+          ? NextResponse.json({ error: 'Too many wrong codes. Wait up to 15 minutes, then try again.' }, { status: 429 })
+          : NextResponse.json({ error: 'That code is not right, or has been used already. Wait for the next code and try again.' }, { status: 401 });
       }
 
-      await recordEvent(await loginAuditContext(req, 'auth.partner-login', user, true), 'auth.partner-login', {
-        email: user.email,
-        role: user.role,
-      });
-
-      return createAuthSession({
-        ...user,
-        partner: user.partner ? { id: user.partner.id, name: user.partner.name } : null,
-      });
+      clearAttempts(key);
+      const response = await completeSignIn(req, user, { twoStep: used === 'backup' ? 'backup-code' : 'app' });
+      response.cookies.set({ ...LOGIN_COOKIE, name: CHALLENGE_COOKIE, value: '', maxAge: 0 });
+      if (body?.remember === true) {
+        response.cookies.set({ ...LOGIN_COOKIE, name: TRUSTED_COOKIE, value: createTrustedDevice(user, enabledAt), maxAge: TRUSTED_DAYS * 86400 });
+      }
+      return response;
     } catch (error) {
-      console.error('Partner login error:', error);
-      return NextResponse.json(
-        { error: 'An error occurred during login' },
-        { status: 500 }
-      );
+      console.error('Two-step login error:', error);
+      return NextResponse.json({ error: 'An error occurred during login' }, { status: 500 });
     }
   },
 
-  // Public: list partners available for login
-  async getLoginPartnersList() {
+  // Superadmin: whether two-step login is on
+  async twoStepStatus(req: NextRequest) {
+    const adminId = (await isPrimaryAdmin(req)) ? await getActorUserId(req) : null;
+    if (!adminId) {
+      return NextResponse.json({ error: 'Two-step login is only for the superadmin' }, { status: 403 });
+    }
+    const row = await prisma.twoStep.findUnique({ where: { userId: adminId }, select: { enabledAt: true, backupCodes: true } });
+    return NextResponse.json({ enabledAt: row?.enabledAt ?? null, backupCodesLeft: row?.enabledAt ? row.backupCodes.length : 0 });
+  },
+
+  /**
+   * Superadmin starts setting up two-step login. Asks for the password again: with only a stolen
+   * session, somebody could otherwise add their own phone and lock the superadmin out.
+   */
+  async twoStepSetup(req: NextRequest) {
     try {
-      const partners = await getLoginPartners();
-      return NextResponse.json({ partners });
+      const adminId = (await isPrimaryAdmin(req)) ? await getActorUserId(req) : null;
+      if (!adminId) {
+        return NextResponse.json({ error: 'Two-step login is only for the superadmin' }, { status: 403 });
+      }
+      const body = await req.json().catch(() => null);
+      const user = await prisma.user.findUniqueOrThrow({ where: { id: adminId } });
+      const key = attemptKey(adminId, req.cookies.get(DEVICE_COOKIE)?.value);
+      if (!beginAttempt(key)) {
+        return NextResponse.json({ error: 'Too many wrong passwords. Wait up to 15 minutes, then try again.' }, { status: 429 });
+      }
+      if (typeof body?.password !== 'string' || !(await compare(body.password, user.password))) {
+        return NextResponse.json({ error: 'The password is not right' }, { status: 400 });
+      }
+      clearAttempts(key);
+
+      const setup = await startTwoStep(adminId, user.email);
+      return setup
+        ? NextResponse.json(setup)
+        : NextResponse.json({ error: 'Two-step login is already on. It can only be turned off on the server.' }, { status: 409 });
     } catch (error) {
-      console.error('Error fetching login partners:', error);
-      return NextResponse.json({ error: 'Failed to load partners' }, { status: 500 });
+      console.error('Error starting two-step setup:', error);
+      return NextResponse.json({ error: 'Failed to start the setup' }, { status: 500 });
+    }
+  },
+
+  // Superadmin finishes the setup with a first code. Signs their other devices out.
+  async twoStepEnable(req: NextRequest) {
+    try {
+      const adminId = (await isPrimaryAdmin(req)) ? await getActorUserId(req) : null;
+      if (!adminId) {
+        return NextResponse.json({ error: 'Two-step login is only for the superadmin' }, { status: 403 });
+      }
+      const body = await req.json().catch(() => null);
+      const code = typeof body?.code === 'string' ? body.code : '';
+      const result = await withAudit(await auditContext(req, 'user.two-step-on'), async (tx) => {
+        const backupCodes = await enableTwoStep(adminId, code, tx);
+        if (!backupCodes) return null;
+        const user = await tx.user.update({ where: { id: adminId }, data: { sessionVersion: { increment: 1 } } });
+        return { backupCodes, user };
+      });
+      if (!result) {
+        return NextResponse.json({ error: 'That code is not right. Check the time on your phone, wait for the next code and try again.' }, { status: 400 });
+      }
+      forgetSession(adminId);
+      const response = NextResponse.json({ backupCodes: result.backupCodes });
+      await setAuthCookie(response, result.user);
+      return response;
+    } catch (error) {
+      console.error('Error enabling two-step login:', error);
+      return NextResponse.json({ error: 'Failed to turn on two-step login' }, { status: 500 });
     }
   },
 
@@ -733,6 +822,7 @@ const handlers = {
       });
       if (!done) return invalidLink();
       forgetSession(user.id);
+      clearAttempts(accountKey(user.id)); // the partner can sign in with it at once
       return NextResponse.json({ success: true });
     } catch (error) {
       console.error('Error setting password from a link:', error);
@@ -808,8 +898,12 @@ export async function POST(req: NextRequest) {
     switch (action) {
       case 'login':
         return handlers.login(req);
-      case 'partner-login':
-        return handlers.partnerLogin(req);
+      case 'two-step-login':
+        return handlers.twoStepLogin(req);
+      case 'two-step-setup':
+        return handlers.twoStepSetup(req);
+      case 'two-step-enable':
+        return handlers.twoStepEnable(req);
       case 'logout':
         return handlers.logout(req);
       case 'create-user':
@@ -856,10 +950,10 @@ export async function GET(req: NextRequest) {
         return await handlers.me(req);
       case 'partners':
         return await handlers.getPartners(req);
+      case 'two-step':
+        return await handlers.twoStepStatus(req);
       case 'list-users':
         return await handlers.listUsers(req);
-      case 'login-partners':
-        return await handlers.getLoginPartnersList();
       default:
         return NextResponse.json({ error: 'Invalid action' }, { status: 400 });
     }

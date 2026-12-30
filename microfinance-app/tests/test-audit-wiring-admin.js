@@ -344,7 +344,7 @@ test('audit wiring: members, partners, templates, users, auth events, exports', 
     };
     const login = (body, token) => userRoute.POST(req('/api/user?action=login', { method: 'POST', body, token }));
 
-    await t.test('login success: admin, partner by email, partner-login', async () => {
+    await t.test('login success: admin, partner by email', async () => {
       let before = await maxAuditId();
       let res = await login({ email: `  ${admin2.email} `, password: passwords.admin2 });
       assert.equal(res.status, 200);
@@ -366,15 +366,6 @@ test('audit wiring: members, partners, templates, users, auth events, exports', 
       assert.equal(row.dataOwnerId, owner.id);
       assert.equal(row.actorPartnerId, partnerRow.id);
       assert.deepEqual(row.newData, { email: partnerUser.email, role: 'partner' });
-
-      before = await maxAuditId();
-      res = await userRoute.POST(req('/api/user?action=partner-login', { method: 'POST', body: { partnerId: partnerRow.id, password: passwords.partner } }));
-      assert.equal(res.status, 200);
-      row = await eventAfter(before);
-      assert.equal(row.action, 'auth.partner-login');
-      assert.equal(row.actorUserId, partnerUser.id);
-      assert.equal(row.dataOwnerId, owner.id);
-      assert.equal(row.actorPartnerId, partnerRow.id);
     });
 
     await t.test('login failures: no actor, org owner when the account exists, reason, identical responses, nothing typed stored', async () => {
@@ -439,22 +430,6 @@ test('audit wiring: members, partners, templates, users, auth events, exports', 
       assert.deepEqual(row.newData, { reason: 'unknown-user' });
       assert.ok(!JSON.stringify(row, (_k, v) => (typeof v === 'bigint' ? String(v) : v)).includes(passwords.owner), 'password typed as identifier is not stored');
       assert.deepEqual(swapped, unknown);
-
-      // Partner-login failures.
-      before = await maxAuditId();
-      const pUnknown = await snapshot(await userRoute.POST(req('/api/user?action=partner-login', { method: 'POST', body: { partnerId: 99999999, password: 'Whatever-1' } })));
-      row = await eventAfter(before);
-      assert.equal(row.action, 'auth.partner-login.failed');
-      assert.equal(row.actorUserId, null);
-      assert.equal(row.dataOwnerId, null);
-      assert.deepEqual(row.newData, { reason: 'unknown-user' });
-      before = await maxAuditId();
-      const pWrong = await snapshot(await userRoute.POST(req('/api/user?action=partner-login', { method: 'POST', body: { partnerId: partnerRow.id, password: 'Whatever-1' } })));
-      row = await eventAfter(before);
-      assert.equal(row.dataOwnerId, owner.id);
-      assert.deepEqual(row.newData, { email: partnerUser.email, reason: 'bad-password' }, 'the matched login\'s email from the DB');
-      assert.deepEqual(pWrong, pUnknown);
-      assert.deepEqual(pWrong, unknown, 'same 401 as the email login');
 
       // Missing fields: a 400 before any credential check, not a login attempt.
       const missing = await silent(() => login({ email: admin2.email }), 'login without password');

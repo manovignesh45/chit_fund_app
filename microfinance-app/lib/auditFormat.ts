@@ -811,7 +811,8 @@ export function describeEvent(event: Pick<AuditEvent, 'primary' | 'rowCount' | '
   }
   if (row.operation === 'EVENT') {
     const details = row.newData ?? {};
-    if (action === 'auth.login' || action === 'auth.partner-login') return 'signed in';
+    // auth.partner-login*: a sign-in by partner id that the app used to have; old events remain.
+    if (action === 'auth.login' || action === 'auth.partner-login') return details.twoStep === 'backup-code' ? 'signed in with a backup code' : 'signed in';
     if (action === 'auth.logout') return 'signed out';
     if (action === 'auth.login.failed' || action === 'auth.partner-login.failed') {
       const who = str(details.email) ?? (details.partnerId != null ? `partner #${details.partnerId}` : null);
@@ -849,6 +850,8 @@ export function describeEvent(event: Pick<AuditEvent, 'primary' | 'rowCount' | '
   if (action === 'user.reset-password') return `set a new password for ${target} with a password link`;
   if (action === 'user.create-superadmin') return `created the superadmin ${target} on the server`;
   if (action === 'user.reset-superadmin-password') return `reset the superadmin password of ${target} on the server`;
+  if (action === 'user.two-step-on') return `turned on two-step login for ${target}`;
+  if (action === 'user.two-step-off') return `turned off two-step login for ${target} on the server`;
   if (action === 'user.change-email') return `changed the email of ${target}`;
   if (action === 'user.verify-email') return `verified the email of ${target}`;
   if (action === 'user.change-password') return `changed the password of ${target}`;

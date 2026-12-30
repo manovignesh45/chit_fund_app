@@ -314,6 +314,15 @@ export const authAPI = {
     return result;
   }),
 
+  /** The code after the password, when login answered `twoStepRequired`. */
+  twoStepLogin: (code: string, remember: boolean) => fetchAPI<any>('/user?action=two-step-login', {
+    method: 'POST',
+    body: JSON.stringify({ code, remember }),
+  }).then((result) => {
+    clearAllCaches();
+    return result;
+  }),
+
   logout: () => fetchAPI<any>('/user?action=logout', {
     method: 'POST',
   }).then((result) => {
