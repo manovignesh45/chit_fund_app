@@ -811,6 +811,7 @@ export function describeEvent(event: Pick<AuditEvent, 'primary' | 'rowCount' | '
   }
   if (row.operation === 'EVENT') {
     const details = row.newData ?? {};
+    // auth.partner-login*: a sign-in by partner id that the app used to have; old events remain.
     if (action === 'auth.login' || action === 'auth.partner-login') return 'signed in';
     if (action === 'auth.logout') return 'signed out';
     if (action === 'auth.login.failed' || action === 'auth.partner-login.failed') {

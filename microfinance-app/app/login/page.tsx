@@ -3,13 +3,13 @@
 /**
  * Sign in. Rendered without the app shell (nav-config `isShellless`).
  * Inputs `#username` and `#password` are relied on by tests and scripts: keep the ids.
- * The request, the stored partner keys and the `?from=` / `?error=` handling are the ones
- * this page always had.
+ * `?from=` is where to go afterwards: only a page of this app is accepted (lib/safeRedirect.ts).
  */
 import React, { useState, useEffect, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Loader2 } from 'lucide-react';
 import { authAPI } from '../../lib/api';
+import { safeRedirectPath } from '../../lib/safeRedirect';
 import PasswordInput from '../components/ui/PasswordInput';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -35,8 +35,7 @@ function LoginForm() {
       try {
         const userData = await authAPI.getCurrentUser();
         if (userData) {
-          const from = searchParams.get('from') || '/dashboard';
-          router.push(from);
+          router.push(safeRedirectPath(searchParams.get('from'), window.location.origin));
         }
       } catch (error) {
         // Not logged in
@@ -63,11 +62,10 @@ function LoginForm() {
         localStorage.removeItem('selectedPartnerName');
       }
 
-      const from = searchParams.get('from') || '/dashboard';
       // Deliberately a full page load, not router.push: the signed-in identity has just
       // changed, so every client cache, context (partner, user) and SSE connection must
       // start again from scratch for the new account.
-      window.location.href = from;
+      window.location.href = safeRedirectPath(searchParams.get('from'), window.location.origin);
     } catch (error: unknown) {
       setError((error instanceof Error && error.message) || 'Login failed. Please try again.');
       setLoading(false);

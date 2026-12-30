@@ -5,14 +5,16 @@ import { SignJWT, jwtVerify } from 'jose';
 import { isPrimaryAdmin, getActorUserId, getAuthPayload, getCurrentUserId, forgetSession } from '../../../lib/auth';
 import { accountLinkUrl, consumeLink, createLink, findLink, isEmailAddress, LINK_HOURS, normaliseEmail } from '../../../lib/accountLinks';
 import { emailTemplates, sendEmail } from '../../../lib/emailConfig';
-import { ensurePartnerLoginUsers, findPartnerLoginUser, getLoginPartners, findUserByEmailOrUsername, unusablePasswordHash } from '../../../lib/partnerLogins';
+import { accountKey, attemptKey, beginAttempt, clearAttempts, createDevice, DEVICE_COOKIE } from '../../../lib/loginThrottle';
+import { ensurePartnerLoginUsers, findUserByEmailOrUsername, unusablePasswordHash } from '../../../lib/partnerLogins';
 import { auditContext, type AuditContext } from '../../../lib/audit/context';
 import { requireDeleteReason } from '../../../lib/audit/reason';
 import { withAudit, recordEvent } from '../../../lib/audit/withAudit';
 
 // Every failed sign-in (no such account, a role that may not sign in, an inactive partner,
-// a wrong password) gets this same 401, so the response does not reveal which accounts exist.
-const INVALID_CREDENTIALS = 'Invalid credentials';
+// a wrong password, an account paused after too many of those) gets this same 401, so the
+// response does not reveal which accounts exist or are paused.
+const INVALID_CREDENTIALS = 'Wrong username or password. After several wrong tries, sign-in is paused for up to 15 minutes, even with the right password.';
 
 // bcrypt hash (cost 10, like real passwords) of a random value nobody knows. When no account
 // matches, the password is compared against this, so that case takes as long as a wrong password.
@@ -219,93 +221,50 @@ const handlers = {
       const user = await findUserByEmailOrUsername(identifier);
 
       // Always run bcrypt, so an unknown account takes as long as a wrong password.
+      // An attempt during a pause does the same work, then is refused.
+      const key = user ? attemptKey(user.id, req.cookies.get(DEVICE_COOKIE)?.value) : null;
+      const paused = !!key && !beginAttempt(key);
       const passwordMatch = await compare(password, user?.password ?? DUMMY_PASSWORD_HASH);
 
       const roleAllowed = user?.role === 'admin' || user?.role === 'partner';
       // A deactivated partner's login no longer works.
       const inactivePartner = user?.role === 'partner' && !!user.partner && !user.partner.isActive;
 
-      if (!user || !roleAllowed || inactivePartner || !passwordMatch) {
+      if (!user || !key || paused || !roleAllowed || inactivePartner || !passwordMatch) {
         // Awaited on every failure path alike (one INSERT), so timing does not depend on why.
         const reason = !user
           ? 'unknown-user'
-          : !passwordMatch
-            ? 'bad-password'
-            : !roleAllowed
-              ? 'role-not-allowed'
-              : 'inactive-partner';
+          : paused
+            ? 'too-many-attempts'
+            : !passwordMatch
+              ? 'bad-password'
+              : !roleAllowed
+                ? 'role-not-allowed'
+                : 'inactive-partner';
         await recordEvent(await loginAuditContext(req, 'auth.login.failed', user, false), 'auth.login.failed',
           failedLoginDetails(user, reason));
         return invalidCredentials();
       }
 
+      clearAttempts(key);
       await recordEvent(await loginAuditContext(req, 'auth.login', user, true), 'auth.login', {
         email: user.email,
         role: user.role,
       });
 
-      return createAuthSession({
+      const response = await createAuthSession({
         ...user,
         partner: user.partner ? { id: user.partner.id, name: user.partner.name } : null,
       });
+      // Kept after signing out; replaced at each sign-in.
+      response.cookies.set({ ...AUTH_COOKIE, name: DEVICE_COOKIE, value: createDevice(user.id), path: '/api/user', maxAge: 60 * 60 * 24 * 180 });
+      return response;
     } catch (error: any) {
       console.error('Login error:', error);
       return NextResponse.json(
         { error: 'An error occurred during login' },
         { status: 500 }
       );
-    }
-  },
-
-  // Partner-specific login (select partner + password)
-  async partnerLogin(req: NextRequest) {
-    try {
-      const body = await req.json().catch(() => null);
-      const partnerId = parseInt(body?.partnerId);
-      const password = body?.password;
-
-      if (!body?.partnerId || typeof password !== 'string' || !password) {
-        return NextResponse.json(
-          { error: 'Partner and password are required' },
-          { status: 400 }
-        );
-      }
-
-      // Only active partners of the primary admin have a usable login (findPartnerLoginUser).
-      const user = Number.isFinite(partnerId) ? await findPartnerLoginUser(partnerId) : null;
-      const passwordMatch = await compare(password, user?.password ?? DUMMY_PASSWORD_HASH);
-      if (!user || !passwordMatch) {
-        await recordEvent(await loginAuditContext(req, 'auth.partner-login.failed', user, false), 'auth.partner-login.failed',
-          failedLoginDetails(user, !user ? 'unknown-user' : 'bad-password'));
-        return invalidCredentials();
-      }
-
-      await recordEvent(await loginAuditContext(req, 'auth.partner-login', user, true), 'auth.partner-login', {
-        email: user.email,
-        role: user.role,
-      });
-
-      return createAuthSession({
-        ...user,
-        partner: user.partner ? { id: user.partner.id, name: user.partner.name } : null,
-      });
-    } catch (error) {
-      console.error('Partner login error:', error);
-      return NextResponse.json(
-        { error: 'An error occurred during login' },
-        { status: 500 }
-      );
-    }
-  },
-
-  // Public: list partners available for login
-  async getLoginPartnersList() {
-    try {
-      const partners = await getLoginPartners();
-      return NextResponse.json({ partners });
-    } catch (error) {
-      console.error('Error fetching login partners:', error);
-      return NextResponse.json({ error: 'Failed to load partners' }, { status: 500 });
     }
   },
 
@@ -733,6 +692,7 @@ const handlers = {
       });
       if (!done) return invalidLink();
       forgetSession(user.id);
+      clearAttempts(accountKey(user.id)); // the partner can sign in with it at once
       return NextResponse.json({ success: true });
     } catch (error) {
       console.error('Error setting password from a link:', error);
@@ -808,8 +768,6 @@ export async function POST(req: NextRequest) {
     switch (action) {
       case 'login':
         return handlers.login(req);
-      case 'partner-login':
-        return handlers.partnerLogin(req);
       case 'logout':
         return handlers.logout(req);
       case 'create-user':
@@ -858,8 +816,6 @@ export async function GET(req: NextRequest) {
         return await handlers.getPartners(req);
       case 'list-users':
         return await handlers.listUsers(req);
-      case 'login-partners':
-        return await handlers.getLoginPartnersList();
       default:
         return NextResponse.json({ error: 'Invalid action' }, { status: 400 });
     }

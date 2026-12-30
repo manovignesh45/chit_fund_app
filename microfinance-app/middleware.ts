@@ -23,7 +23,7 @@ const rateLimitMap = new Map<string, { count: number; resetTime: number }>();
 // /api/user actions that check or set a password, or take an account link's token. These are
 // always counted per IP in their own, stricter bucket, even when the caller has a valid
 // session, so holding one session cannot buy a higher rate for guessing someone else's password.
-const credentialActions = new Set(['login', 'partner-login', 'change-password', 'link-info', 'verify-email', 'set-password']);
+const credentialActions = new Set(['login', 'change-password', 'link-info', 'verify-email', 'set-password']);
 
 // Drop expired windows once the map gets large. If it is still large (many distinct keys
 // inside one minute, e.g. spoofed X-Forwarded-For values), also drop the oldest entries so
