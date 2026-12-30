@@ -21,6 +21,7 @@ const DB_URL = `postgresql://${encodeURIComponent(require('node:os').userInfo().
 Object.assign(process.env, {
   DATABASE_URL: DB_URL,
   JWT_SECRET: 'audit-wiring-admin-test-secret',
+  APP_URL: 'http://localhost:3055',
   TS_NODE_COMPILER_OPTIONS: JSON.stringify({ module: 'CommonJS', jsx: 'react-jsx' }),
   SMTP_HOST: '127.0.0.1', SMTP_PORT: '9', SMTP_SECURE: 'false', SMTP_USER: 'x', SMTP_PASS: 'x',
   SMTP_FROM: 'test@example.invalid', SMTP_FROM_NAME: 'test', DEFAULT_EMAIL_RECIPIENTS: 'test@example.invalid',
@@ -97,15 +98,15 @@ async function audited(call, expect) {
   const before = await maxAuditId();
   const res = await call();
   const rows = await rowsAfter(before);
-  const label = expect.action;
+  const label = expect.action ?? expect.actions.join(' + ');
   if (expect.status) assert.equal(res.status, expect.status, `${label}: HTTP ${res.status} ${res.status >= 400 ? await res.clone().text() : ''}`);
   assert.ok(rows.length >= (expect.min ?? 1), `${label}: expected audit rows, got ${rows.length}`);
   assert.deepEqual(rows.filter(r => r.source !== 'app').map(r => `${r.source} ${r.tableName} ${r.operation}`), [], `${label}: every row is source=app`);
   const requestIds = new Set(rows.map(r => r.requestId));
-  assert.equal(requestIds.size, 1, `${label}: one request id`);
+  assert.equal(requestIds.size, expect.actions ? new Set(expect.actions).size : 1, `${label}: one request id per action`);
   assert.ok(rows[0].requestId, `${label}: request id set`);
-  for (const row of rows) {
-    assert.equal(row.action, expect.action, `${label}: action on ${row.tableName} ${row.operation}`);
+  for (const [i, row] of rows.entries()) {
+    assert.equal(row.action, expect.action ?? expect.actions[i], `${label}: action on ${row.tableName} ${row.operation}`);
     assert.equal(row.actorUserId, expect.actor, `${label}: actor`);
     assert.equal(row.dataOwnerId, expect.owner, `${label}: owner`);
     assert.equal(row.actorPartnerId, expect.partner ?? null, `${label}: partner`);
@@ -250,7 +251,7 @@ test('audit wiring: members, partners, templates, users, auth events, exports', 
     });
 
     // ---------------- users ----------------
-    await t.test('users: list-users creates missing partner logins; create / set-password / change-password / delete', async () => {
+    await t.test('users: list-users creates missing partner logins; create / change-email / change-password / delete', async () => {
       const bare = await prisma.partner.create({ data: { name: `Bare ${tag}`, createdById: owner.id } });
       const list = await audited(
         () => userRoute.GET(req('/api/user?action=list-users', { token: ownerToken })),
@@ -260,25 +261,21 @@ test('audit wiring: members, partners, templates, users, auth events, exports', 
       await silent(() => userRoute.GET(req('/api/user?action=list-users', { token: ownerToken })), 'list-users (nothing to create)');
 
       const { res } = await audited(
-        () => userRoute.POST(req('/api/user?action=create-user', { method: 'POST', token: ownerToken, body: { name: `Created ${tag}`, email: `created-${tag}@test.invalid`, password: passwords.created, role: 'admin' } })),
-        { action: 'user.create', status: 201, tables: ['User INSERT'], ...asOwner });
+        () => userRoute.POST(req('/api/user?action=create-user', { method: 'POST', token: ownerToken, body: { name: `Created ${tag}`, email: `created-${tag}@test.invalid` } })),
+        { status: 201, tables: ['User INSERT', '_event EVENT'], actions: ['user.create', 'user.send-verification'], ...asOwner });
       const created = await res.json();
 
-      // A root admin created that way is not in the owner's org; make it a member so the org rules allow the next steps.
-      await prisma.user.update({ where: { id: created.id }, data: { dataOwnerId: owner.id } });
-
-      const setPw = await audited(
-        () => userRoute.POST(req('/api/user?action=set-user-password', { method: 'POST', token: ownerToken, body: { userId: created.id, newPassword: passwords.reset } })),
-        { action: 'user.set-password', status: 200, tables: ['User UPDATE'], ...asOwner });
-      assert.deepEqual(setPw.rows[0].changedFields, ['password'], 'the password change itself is visible');
-      assert.equal(setPw.rows[0].oldData.password, '[redacted]');
-      assert.equal(setPw.rows[0].newData.password, '[redacted]');
+      const email = await audited(
+        () => userRoute.POST(req('/api/user?action=change-email', { method: 'POST', token: ownerToken, body: { userId: created.id, email: `moved-${tag}@test.invalid` } })),
+        { status: 200, tables: ['User UPDATE', '_event EVENT'], actions: ['user.change-email', 'user.send-verification'], ...asOwner });
+      assert.deepEqual(email.rows[0].changedFields, ['pendingEmail'], 'the login email itself is unchanged until verified');
 
       const change = await audited(
         () => userRoute.POST(req('/api/user?action=change-password', { method: 'POST', token: partnerToken, body: { currentPassword: passwords.partner, newPassword: passwords.changed } })),
         { action: 'user.change-password', status: 200, tables: ['User UPDATE'], ...asPartner });
       assert.equal(change.rows[0].recordId, partnerUser.id);
       passwords.partner = passwords.changed;
+      partnerToken = change.res.cookies.get('auth_token').value; // older tokens are signed out
       const wrongCurrent = await silent(() => userRoute.POST(req('/api/user?action=change-password', { method: 'POST', token: partnerToken, body: { currentPassword: 'wrong-wrong', newPassword: 'whatever123' } })), 'change-password wrong current');
       assert.equal(wrongCurrent.status, 401);
 
@@ -291,6 +288,7 @@ test('audit wiring: members, partners, templates, users, auth events, exports', 
       // Partner logins cannot manage users.
       const denied = await silent(() => userRoute.POST(req('/api/user?action=create-user', { method: 'POST', token: partnerToken, body: { name: 'x', email: `x-${tag}@test.invalid`, password: 'longenough1' } })), 'create-user by partner');
       assert.equal(denied.status, 403);
+      sentMail.length = 0; // the verification mails above
     });
 
     await t.test('list-users: one commit per created partner login; rows land in the org the logins are for (two orgs)', async () => {

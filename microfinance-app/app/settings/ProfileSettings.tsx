@@ -4,7 +4,8 @@
  * Settings: the signed-in account (read-only) and the change-password form.
  * The request is the one this page always sent: `authAPI.changePassword` →
  * POST /api/user?action=change-password `{ currentPassword, newPassword }`; the
- * confirmation is only compared in the browser and never sent.
+ * confirmation is only compared in the browser and never sent. The superadmin gets a note
+ * instead: their password is only changed on the server (scripts/superadmin.ts).
  */
 import React, { useState } from 'react';
 import { Loader2 } from 'lucide-react';
@@ -24,7 +25,7 @@ const EMPTY_PASSWORDS = { currentPassword: '', newPassword: '', confirmPassword:
 
 export default function ProfileSettings() {
   // The account is already loaded by PartnerContext (/api/user?action=me).
-  const { currentUser, loading, error: accountError, refreshPartners } = usePartner();
+  const { currentUser, loading, error: accountError, refreshPartners, isPrimaryAdmin } = usePartner();
 
   const [passwordForm, setPasswordForm] = useState(EMPTY_PASSWORDS);
   const [passwordSubmitting, setPasswordSubmitting] = useState(false);
@@ -73,48 +74,54 @@ export default function ProfileSettings() {
         </FormField>
       </FormSection>
 
-      <FormSection title="Change password" description="Enter your current password to set a new one." columns={1}>
-        <form onSubmit={handlePasswordSubmit} className="max-w-md space-y-4">
-          {passwordError ? (
-            <p role="alert" className="rounded-md border border-destructive-border bg-destructive-subtle px-3 py-2 text-sm text-destructive-text">
-              {passwordError}
-            </p>
-          ) : null}
-          <FormField label="Current password" required>
-            <PasswordInput
-              autoComplete="current-password"
-              value={passwordForm.currentPassword}
-              onChange={(e) => setPasswordForm({ ...passwordForm, currentPassword: e.target.value })}
-            />
-          </FormField>
-          <FormField label="New password" required description="At least 8 characters.">
-            <PasswordInput
-              minLength={8}
-              autoComplete="new-password"
-              value={passwordForm.newPassword}
-              onChange={(e) => setPasswordForm({ ...passwordForm, newPassword: e.target.value })}
-              placeholder="Min 8 characters"
-            />
-          </FormField>
-          <FormField label="Confirm new password" required error={mismatch ? 'New password and confirmation do not match' : undefined}>
-            <PasswordInput
-              minLength={8}
-              autoComplete="new-password"
-              value={passwordForm.confirmPassword}
-              onChange={(e) => {
-                setMismatch(false);
-                setPasswordForm({ ...passwordForm, confirmPassword: e.target.value });
-              }}
-            />
-          </FormField>
-          <FormActions sticky={false} align="end" className="sm:justify-start">
-            <Button type="submit" disabled={passwordSubmitting} aria-busy={passwordSubmitting || undefined}>
-              {passwordSubmitting ? <Loader2 aria-hidden="true" className="motion-safe:animate-spin" /> : null}
-              {passwordSubmitting ? 'Updating…' : 'Update password'}
-            </Button>
-          </FormActions>
-        </form>
-      </FormSection>
+      {profileLoading ? null : isPrimaryAdmin ? (
+        <FormSection title="Password" description="The superadmin's password can only be changed on the server, not from the app." columns={1}>
+          <p className="text-sm text-muted-foreground">Run the superadmin script in the server terminal (see docs/DEPLOY.md, &quot;Superadmin account&quot;).</p>
+        </FormSection>
+      ) : (
+        <FormSection title="Change password" description="Enter your current password to set a new one." columns={1}>
+          <form onSubmit={handlePasswordSubmit} className="max-w-md space-y-4">
+            {passwordError ? (
+              <p role="alert" className="rounded-md border border-destructive-border bg-destructive-subtle px-3 py-2 text-sm text-destructive-text">
+                {passwordError}
+              </p>
+            ) : null}
+            <FormField label="Current password" required>
+              <PasswordInput
+                autoComplete="current-password"
+                value={passwordForm.currentPassword}
+                onChange={(e) => setPasswordForm({ ...passwordForm, currentPassword: e.target.value })}
+              />
+            </FormField>
+            <FormField label="New password" required description="At least 8 characters.">
+              <PasswordInput
+                minLength={8}
+                autoComplete="new-password"
+                value={passwordForm.newPassword}
+                onChange={(e) => setPasswordForm({ ...passwordForm, newPassword: e.target.value })}
+                placeholder="Min 8 characters"
+              />
+            </FormField>
+            <FormField label="Confirm new password" required error={mismatch ? 'New password and confirmation do not match' : undefined}>
+              <PasswordInput
+                minLength={8}
+                autoComplete="new-password"
+                value={passwordForm.confirmPassword}
+                onChange={(e) => {
+                  setMismatch(false);
+                  setPasswordForm({ ...passwordForm, confirmPassword: e.target.value });
+                }}
+              />
+            </FormField>
+            <FormActions sticky={false} align="end" className="sm:justify-start">
+              <Button type="submit" disabled={passwordSubmitting} aria-busy={passwordSubmitting || undefined}>
+                {passwordSubmitting ? <Loader2 aria-hidden="true" className="motion-safe:animate-spin" /> : null}
+                {passwordSubmitting ? 'Updating…' : 'Update password'}
+              </Button>
+            </FormActions>
+          </form>
+        </FormSection>
+      )}
     </>
   );
 }

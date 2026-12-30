@@ -53,7 +53,8 @@
 2. **Required secure environment variables**:
    - `JWT_SECRET` - Strong random string (32+ characters)
    - `DATABASE_URL` - Should use SSL connection
-   - `ADMIN_PASSWORD` - Strong password (8+ chars, mixed case, numbers)
+   - Never put the superadmin password in an environment variable: `npm run superadmin -- create` and
+     `-- reset-password` ask for it
 
 3. **Generate strong JWT secret**:
    ```bash

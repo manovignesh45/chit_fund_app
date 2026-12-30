@@ -6,7 +6,7 @@ import { clientIp } from './lib/clientIp';
 
 // List of paths that don't require authentication. Matched as whole path segments
 // (matchesPath), so '/api/user' does not also open '/api/users'.
-const publicPaths = ['/login', '/api/user', '/api/health'];
+const publicPaths = ['/login', '/account-link', '/api/user', '/api/health'];
 
 function matchesPath(pathname: string, path: string): boolean {
   return pathname === path || pathname.startsWith(path + '/');
@@ -20,10 +20,10 @@ const CREDENTIAL_LIMIT = 10; // per IP per minute, password-checking /api/user a
 const MAX_BUCKETS = 5000;
 const rateLimitMap = new Map<string, { count: number; resetTime: number }>();
 
-// /api/user actions that check or set a password. These are always counted per IP in their
-// own, stricter bucket, even when the caller has a valid session, so holding one session
-// cannot buy a higher rate for guessing someone else's password.
-const credentialActions = new Set(['login', 'partner-login', 'change-password', 'set-user-password']);
+// /api/user actions that check or set a password, or take an account link's token. These are
+// always counted per IP in their own, stricter bucket, even when the caller has a valid
+// session, so holding one session cannot buy a higher rate for guessing someone else's password.
+const credentialActions = new Set(['login', 'partner-login', 'change-password', 'link-info', 'verify-email', 'set-password']);
 
 // Drop expired windows once the map gets large. If it is still large (many distinct keys
 // inside one minute, e.g. spoofed X-Forwarded-For values), also drop the oldest entries so

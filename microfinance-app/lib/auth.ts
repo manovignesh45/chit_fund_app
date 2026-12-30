@@ -10,9 +10,46 @@ export interface DecodedToken {
   role: string;
   iat: number;
   exp: number;
+  /** User.sessionVersion when the token was issued; absent on tokens from before it existed. */
+  sv?: number;
+}
+
+/**
+ * A signed token is only good while its login is: the login must still exist, its partner must
+ * be active, and User.sessionVersion must not have been raised since (password changed or reset).
+ * Looked up per login and kept for a few seconds, because one request asks several times.
+ */
+const SESSION_TTL_MS = 15_000;
+const SESSION_CACHE_MAX = 500;
+const sessionStore = globalThis as unknown as { __sessionVersions?: Map<number, { version: number | null; expires: number }> };
+const sessionVersions = (sessionStore.__sessionVersions ??= new Map());
+
+/** Call after committing a change that ends a login's sessions, so that it applies at once. */
+export function forgetSession(userId: number): void {
+  sessionVersions.delete(userId);
+}
+
+async function isSessionLive(payload: DecodedToken): Promise<boolean> {
+  const userId = payload.actorId ?? payload.id;
+  const now = Date.now();
+  let entry = sessionVersions.get(userId);
+  if (!entry || entry.expires <= now) {
+    const { default: prisma } = await import('./prisma');
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { role: true, sessionVersion: true, partner: { select: { isActive: true } } },
+    });
+    // Same rule as signing in: a deactivated partner's login does not work.
+    const usable = !!user && !(user.role === 'partner' && user.partner?.isActive === false);
+    entry = { version: usable ? user.sessionVersion : null, expires: now + SESSION_TTL_MS };
+    if (sessionVersions.size >= SESSION_CACHE_MAX) sessionVersions.clear();
+    sessionVersions.set(userId, entry);
+  }
+  return entry.version !== null && entry.version === (payload.sv ?? 0);
 }
 
 async function getTokenPayload(request?: NextRequest): Promise<DecodedToken | null> {
+  let payload: DecodedToken;
   try {
     let token: string | undefined;
 
@@ -34,11 +71,13 @@ async function getTokenPayload(request?: NextRequest): Promise<DecodedToken | nu
       throw new Error('JWT_SECRET must be set in the .env file');
     }
 
-    return verify(token, jwtSecret) as DecodedToken;
+    payload = verify(token, jwtSecret) as DecodedToken;
   } catch (error) {
     console.error('Error decoding auth token:', error);
     return null;
   }
+  // Outside the try: a database failure is an error, not a signed-out user.
+  return (await isSessionLive(payload)) ? payload : null;
 }
 
 /**

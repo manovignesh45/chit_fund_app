@@ -3,6 +3,7 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import { NativeSelect } from '@/components/kit/native-select';
+import { isShellless } from '@/components/kit/app-shell/nav-config';
 import { clearAllCaches, revalidateAll } from '../../lib/query/invalidate';
 
 // The selection dialog (Radix dialog/sheet) loads the first time it is needed, not with every page.
@@ -150,6 +151,11 @@ export function PartnerProvider({ children }: PartnerProviderProps) {
         try {
           const { res } = await profilePromise;
           if (res?.ok && !res.bodyUsed) applyIdentity(await res.json());
+          // Signed out from elsewhere (password reset, login removed): the page itself still opened.
+          if (res?.status === 401 && !isShellless(window.location.pathname)) {
+            window.location.href = '/login?error=session_expired';
+            return;
+          }
         } catch {
           /* the error below is what the user sees */
         }
@@ -206,7 +212,7 @@ export function PartnerProvider({ children }: PartnerProviderProps) {
       partners.length > 0 &&
       !selectedPartner
     ) {
-      if (typeof window !== 'undefined' && !window.location.pathname.includes('/login')) {
+      if (typeof window !== 'undefined' && !isShellless(window.location.pathname)) {
         setShowPartnerModal(true);
       }
     }

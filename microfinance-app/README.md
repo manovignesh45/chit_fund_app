@@ -105,8 +105,8 @@ microfinance-app
    - Add the following environment variables in Vercel:
      - `DATABASE_URL`: Your MySQL database connection string
      - `JWT_SECRET`: A strong secret key for JWT authentication
-     - `ADMIN_EMAIL`: Admin login email
-     - `ADMIN_PASSWORD`: Admin login password
+     - `ADMIN_EMAIL`: Superadmin's email address
+   - Create the superadmin with `npm run superadmin -- create` (it asks for the password)
 
 ## License
 This project is licensed under the MIT License.

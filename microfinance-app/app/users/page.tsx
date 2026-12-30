@@ -2,18 +2,17 @@
 
 /**
  * User accounts (List template, primary admin only): one login per business partner.
- * "Add user" opens the create form in a dialog; each partner row's menu has "Set password"
- * (the primary admin sets that login's password) and Delete, which asks first. The requests, bodies
- * and checks are the ones this page always used (lib/query/users.ts); the server decides
- * who may list, create and delete.
+ * "Add user" opens the create form in a dialog; each partner row's menu has "Change email" (the
+ * partner confirms the address through a mailed link), "Send password link" (the partner chooses
+ * their own password) and Delete, which asks first. The requests are in lib/query/users.ts;
+ * the server decides who may do what.
  */
 import * as React from 'react';
-import { Info, KeyRound, Loader2, Plus, ShieldCheck, Trash2 } from 'lucide-react';
+import { Check, Copy, Info, KeyRound, Loader2, Mail, Plus, ShieldCheck, Trash2 } from 'lucide-react';
 
 import { toast } from '@/lib/toast';
 import { invalidateUsers, useUsers, usePartnerOptions, userWrites, type AppUser } from '@/lib/query/users';
 import { usePartner } from '../contexts/PartnerContext';
-import PasswordInput from '../components/ui/PasswordInput';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -27,8 +26,9 @@ import { PageContainer, PageSkeleton } from '@/components/kit/page-container';
 import { iconOnPhone, PageHeader } from '@/components/kit/page-header';
 import { ResponsiveDialog } from '@/components/kit/responsive-dialog';
 import { RowActions, type RowAction } from '@/components/kit/row-actions';
+import { StatusBadge } from '@/components/kit/status-badge';
 
-const EMPTY_FORM = { name: '', email: '', password: '', partnerId: '', role: 'partner' };
+const EMPTY_FORM = { name: '', email: '', partnerId: '', role: 'partner' };
 
 export default function UsersPage() {
   return (
@@ -48,13 +48,36 @@ function RoleBadge({ user }: { user: AppUser }) {
   );
 }
 
+/** The login email, whether the partner confirmed it, and a new one that is waiting. */
+function EmailStatus({ user }: { user: AppUser }) {
+  return (
+    <div className="space-y-1 text-sm">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <span className="break-all text-muted-foreground">{user.email}</span>
+        {user.dataOwnerId ? (
+          user.emailVerifiedAt ? <StatusBadge status="Paid" label="Verified" /> : <StatusBadge status="Pending" label="Not verified" />
+        ) : null}
+      </div>
+      {user.pendingEmail ? (
+        <p className="break-all text-xs text-muted-foreground">Waiting for the partner to verify {user.pendingEmail}</p>
+      ) : null}
+    </div>
+  );
+}
+
+function verificationToast(email: string, sent: boolean) {
+  if (sent) toast.success('Verification link sent', { description: `${email} is used once the partner opens the link and confirms.` });
+  else toast.error("The verification email couldn't be sent", { description: `${email} is saved. Try again from Change email in the row menu.` });
+}
+
 function Users() {
   const { isPrimaryAdmin, currentUser, loading: profileLoading, error: profileError, refreshPartners } = usePartner();
   const users = useUsers(isPrimaryAdmin);
   const partners = usePartnerOptions(isPrimaryAdmin);
   const [formOpen, setFormOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState<AppUser | null>(null);
-  const [settingPassword, setSettingPassword] = React.useState<AppUser | null>(null);
+  const [changingEmail, setChangingEmail] = React.useState<AppUser | null>(null);
+  const [sendingLink, setSendingLink] = React.useState<AppUser | null>(null);
 
   if (profileLoading) return <PageSkeleton rows={4} />;
 
@@ -86,13 +109,14 @@ function Users() {
   };
 
   const rowActions = (u: AppUser): RowAction[] => [
-    { label: 'Set password', icon: KeyRound, opensDialog: true, onSelect: () => setSettingPassword(u) },
+    { label: 'Change email', icon: Mail, opensDialog: true, onSelect: () => setChangingEmail(u) },
+    { label: 'Send password link', icon: KeyRound, opensDialog: true, onSelect: () => setSendingLink(u) },
     { label: 'Delete', icon: Trash2, destructive: true, separatorBefore: true, opensDialog: true, onSelect: () => setDeleting(u) },
   ];
 
   const columns: DataTableColumn<AppUser>[] = [
     { id: 'name', header: 'Name', cell: (u) => <span className="font-medium text-foreground">{u.name}</span> },
-    { id: 'email', header: 'Email', cell: (u) => <span className="break-all text-muted-foreground">{u.email}</span> },
+    { id: 'email', header: 'Email', cell: (u) => <EmailStatus user={u} /> },
     { id: 'role', header: 'Role', cell: (u) => <RoleBadge user={u} /> },
     { id: 'partner', header: 'Partner', cell: (u) => u.partner?.name || <span className="text-muted-foreground">—</span> },
     {
@@ -142,7 +166,7 @@ function Users() {
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <p className="font-medium text-foreground">{u.name}</p>
-                  <p className="break-all text-sm text-muted-foreground">{u.email}</p>
+                  <EmailStatus user={u} />
                 </div>
                 <RoleBadge user={u} />
               </div>
@@ -164,9 +188,9 @@ function Users() {
       <div className="mt-4 flex gap-3 rounded-lg border border-info-border bg-info-subtle p-4 text-sm text-info-text">
         <Info aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" />
         <p>
-          <strong>How it works:</strong> Each partner gets their own email and password. When they log in, they are automatically linked to their
-          partner profile — no selection popup. A new business partner gets a login automatically, without a usable password: choose
-          Set password from its row menu before they sign in. Your existing primary admin account keeps full access and can still switch partners from the header.
+          <strong>How it works:</strong> Each partner has their own login, linked to their partner profile. A new business partner gets a login
+          automatically, with a made-up email and no usable password. From its row menu, choose Change email to enter the partner&apos;s real
+          address, which they confirm from their inbox, and Send password link so they can choose their own password. Only you can start either. Your existing primary admin account keeps full access and can still switch partners from the header.
         </p>
       </div>
 
@@ -177,7 +201,8 @@ function Users() {
         assignedPartnerIds={assignedPartnerIds}
       />
 
-      <SetPasswordDialog user={settingPassword} onOpenChange={(open) => !open && setSettingPassword(null)} />
+      <ChangeEmailDialog user={changingEmail} onOpenChange={(open) => !open && setChangingEmail(null)} />
+      <PasswordLinkDialog user={sendingLink} onOpenChange={(open) => !open && setSendingLink(null)} />
 
       <ConfirmDialog
         open={deleting !== null}
@@ -224,12 +249,12 @@ function CreateUserDialog({
     setSubmitting(true);
     setFormError(null);
     try {
-      // The body the page has always sent: the form values, partnerId as a number (or null).
       const created = await userWrites.create({
         ...formData,
         partnerId: formData.partnerId ? parseInt(formData.partnerId) : null,
       });
-      toast.success('Login account created', { description: created?.email ?? formData.email });
+      toast.success('Login account created', { description: created.name });
+      verificationToast(created.email, created.verificationSent);
       void invalidateUsers();
       onOpenChange(false);
     } catch (err) {
@@ -243,7 +268,7 @@ function CreateUserDialog({
       open={open}
       onOpenChange={(next) => !submitting && onOpenChange(next)}
       title="Create partner login"
-      description="The partner signs in with this email and password and is linked to the partner you choose."
+      description="The partner is mailed a link to verify this email. Then send them a password link from the row menu."
       size="lg"
       footer={
         <>
@@ -277,15 +302,6 @@ function CreateUserDialog({
               placeholder="partner@email.com"
             />
           </FormField>
-          <FormField label="Password" required description="At least 8 characters.">
-            <PasswordInput
-              minLength={8}
-              autoComplete="new-password"
-              value={formData.password}
-              onChange={(e) => setFormData({ ...formData, password: e.target.value })}
-              placeholder="Min 8 characters"
-            />
-          </FormField>
           <FormField label="Linked partner" required>
             <NativeSelect
               value={formData.partnerId}
@@ -309,46 +325,51 @@ function CreateUserDialog({
   );
 }
 
-function SetPasswordDialog({ user, onOpenChange }: { user: AppUser | null; onOpenChange: (open: boolean) => void }) {
+function FormAlert({ children }: { children: React.ReactNode }) {
+  return (
+    <p role="alert" className="rounded-md border border-destructive-border bg-destructive-subtle px-3 py-2 text-sm text-destructive-text">
+      {children}
+    </p>
+  );
+}
+
+function ChangeEmailDialog({ user, onOpenChange }: { user: AppUser | null; onOpenChange: (open: boolean) => void }) {
   const formId = React.useId();
-  const [password, setPassword] = React.useState('');
+  const [email, setEmail] = React.useState('');
   const [submitting, setSubmitting] = React.useState(false);
   const [formError, setFormError] = React.useState<string | null>(null);
-  const open = user !== null;
 
-  // A fresh form each time the dialog opens.
+  // A fresh form each time the dialog opens; an address still waiting is filled in to resend.
   React.useEffect(() => {
-    if (!open) return;
-    setPassword('');
+    if (!user) return;
+    setEmail(user.pendingEmail ?? '');
     setFormError(null);
     setSubmitting(false);
-  }, [open]);
+  }, [user]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || submitting) return;
-    if (password.length < 8) {
-      setFormError('Password must be at least 8 characters');
-      return;
-    }
     setSubmitting(true);
     setFormError(null);
     try {
-      await userWrites.setPassword(user.id, password);
-      toast.success('Password updated', { description: `${user.name} can now sign in with the new password.` });
+      const result = await userWrites.changeEmail(user.id, email);
+      if (result.verified) toast.success('Email change cancelled', { description: `${result.email} stays the login email.` });
+      else verificationToast(result.email, result.verificationSent);
+      void invalidateUsers();
       onOpenChange(false);
     } catch (err) {
-      setFormError(errorMessage(err) ?? 'Failed to set password');
+      setFormError(errorMessage(err) ?? 'Failed to change the email');
       setSubmitting(false);
     }
   };
 
   return (
     <ResponsiveDialog
-      open={open}
+      open={user !== null}
       onOpenChange={(next) => !submitting && onOpenChange(next)}
-      title={user ? `Set password for ${user.name}` : 'Set password'}
-      description="Choose a new password for this login and share it with the partner. Their old password stops working."
+      title={user ? `Change email for ${user.name}` : 'Change email'}
+      description="The partner is mailed a verification link. The new address is used once they open it and confirm."
       footer={
         <>
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={submitting}>
@@ -356,28 +377,111 @@ function SetPasswordDialog({ user, onOpenChange }: { user: AppUser | null; onOpe
           </Button>
           <Button type="submit" form={formId} disabled={submitting} aria-busy={submitting || undefined}>
             {submitting ? <Loader2 aria-hidden="true" className="motion-safe:animate-spin" /> : null}
-            {submitting ? 'Saving…' : 'Set password'}
+            {submitting ? 'Sending…' : 'Send verification link'}
           </Button>
         </>
       }
     >
       <form id={formId} onSubmit={handleSubmit} className="space-y-4">
-        <FormField label="New password" required description="At least 8 characters.">
-          <PasswordInput
-            minLength={8}
-            autoComplete="new-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="Min 8 characters"
-          />
+        <FormField label="Partner's email" required description={user ? `Current login email: ${user.email}` : undefined}>
+          <Input type="email" autoComplete="off" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="partner@email.com" />
         </FormField>
-        {user ? <p className="break-all text-sm text-muted-foreground">Login: {user.email}</p> : null}
-        {formError ? (
-          <p role="alert" className="rounded-md border border-destructive-border bg-destructive-subtle px-3 py-2 text-sm text-destructive-text">
-            {formError}
-          </p>
-        ) : null}
+        {formError ? <FormAlert>{formError}</FormAlert> : null}
       </form>
+    </ResponsiveDialog>
+  );
+}
+
+function PasswordLinkDialog({ user, onOpenChange }: { user: AppUser | null; onOpenChange: (open: boolean) => void }) {
+  const [busy, setBusy] = React.useState<'email' | 'copy' | null>(null);
+  const [link, setLink] = React.useState<{ url: string; hours: number } | null>(null);
+  const [copied, setCopied] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  const linkRef = React.useRef<HTMLInputElement>(null);
+
+  React.useEffect(() => {
+    if (!user) return;
+    setBusy(null);
+    setLink(null);
+    setCopied(false);
+    setError(null);
+  }, [user]);
+
+  const send = async (delivery: 'email' | 'copy') => {
+    if (!user || busy) return;
+    setBusy(delivery);
+    setError(null);
+    try {
+      const result = await userWrites.passwordLink(user.id, delivery);
+      if (result.url) {
+        setLink({ url: result.url, hours: result.expiresInHours });
+      } else {
+        toast.success('Password link sent', { description: `${result.email}. It works once and expires in ${result.expiresInHours} hours.` });
+        onOpenChange(false);
+      }
+    } catch (err) {
+      setError(errorMessage(err) ?? 'Failed to create the password link');
+    }
+    setBusy(null);
+  };
+
+  const copy = async () => {
+    if (!link) return;
+    try {
+      await navigator.clipboard.writeText(link.url);
+      setCopied(true);
+    } catch {
+      // No clipboard access (e.g. plain http): select it so it can be copied by hand.
+      linkRef.current?.select();
+      setError("Couldn't copy automatically. The link is selected: copy it by hand.");
+    }
+  };
+
+  return (
+    <ResponsiveDialog
+      open={user !== null}
+      onOpenChange={(next) => !busy && onOpenChange(next)}
+      title={user ? `Password link for ${user.name}` : 'Password link'}
+      description="The partner opens the link and chooses their own password. Their present password works until then."
+      footer={
+        link ? (
+          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            Done
+          </Button>
+        ) : (
+          <>
+            <Button type="button" variant="outline" onClick={() => void send('copy')} disabled={busy !== null} aria-busy={busy === 'copy' || undefined}>
+              {busy === 'copy' ? <Loader2 aria-hidden="true" className="motion-safe:animate-spin" /> : null}
+              Create link to share
+            </Button>
+            <Button type="button" onClick={() => void send('email')} disabled={busy !== null || !user?.emailVerifiedAt} aria-busy={busy === 'email' || undefined}>
+              {busy === 'email' ? <Loader2 aria-hidden="true" className="motion-safe:animate-spin" /> : null}
+              Email the link
+            </Button>
+          </>
+        )
+      }
+    >
+      <div className="space-y-4 text-sm">
+        {link ? (
+          <>
+            <FormField label="Password link" description={`Works once and expires in ${link.hours} hours. Share it with ${user?.name ?? 'the partner'} only: whoever opens it can set the password.`}>
+              <Input ref={linkRef} readOnly value={link.url} onFocus={(e) => e.currentTarget.select()} />
+            </FormField>
+            <Button type="button" onClick={() => void copy()}>
+              {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+              {copied ? 'Copied' : 'Copy link'}
+            </Button>
+          </>
+        ) : user?.emailVerifiedAt ? (
+          <p className="break-words text-muted-foreground">Email it to {user.email}, or create a link to share yourself, for example on WhatsApp.</p>
+        ) : (
+          <p className="break-words text-muted-foreground">
+            {user?.email} is not verified, so the link can&apos;t be emailed. Create a link and share it yourself, for example on WhatsApp.
+          </p>
+        )}
+        {error ? <FormAlert>{error}</FormAlert> : null}
+      </div>
     </ResponsiveDialog>
   );
 }

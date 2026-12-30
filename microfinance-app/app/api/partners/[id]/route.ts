@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import prisma from '../../../../lib/prisma';
-import { getCurrentUserId, isPrimaryAdmin } from '../../../../lib/auth';
+import { getCurrentUserId, isPrimaryAdmin, forgetSession } from '../../../../lib/auth';
 import { ensurePartnerLoginUserInTx } from '../../../../lib/partnerLogins';
 import { auditContext } from '../../../../lib/audit/context';
 import { requireDeleteReason } from '../../../../lib/audit/reason';
@@ -88,6 +88,12 @@ export async function PATCH(
 
     if (!result) {
       return NextResponse.json({ error: 'Partner not found' }, { status: 404 });
+    }
+
+    // A deactivated partner is signed out at once (lib/auth refuses the login's tokens).
+    if (typeof isActive === 'boolean') {
+      const logins = await prisma.user.findMany({ where: { partnerId: parseInt(params.id) }, select: { id: true } });
+      for (const login of logins) forgetSession(login.id);
     }
 
     return NextResponse.json(result);

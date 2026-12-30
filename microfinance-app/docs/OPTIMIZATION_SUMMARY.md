@@ -62,7 +62,7 @@ This document summarizes the code optimization and cleanup performed on the micr
    - Added useful npm scripts:
      - `npm run optimize` - Run comprehensive optimization
      - `npm run check-app` - Check application status
-     - `npm run setup-admin` - Set up admin user
+     - `npm run superadmin -- create` - Create the superadmin (or `-- reset-password`)
      - `npm run verify-auth` - Verify authentication
 
 4. **`app/api/chit-funds/export/route.ts`**
@@ -120,13 +120,10 @@ After optimization, the following scripts are available:
 - `npm run format` - Format code with Prettier
 - `npm run analyze` - Analyze bundle size
 
-### Database
-- `npm run seed` - Seed database with sample data
-
 ### Optimization & Maintenance
 - `npm run optimize` - Run comprehensive optimization
 - `npm run check-app` - Check application health
-- `npm run setup-admin` - Set up admin user
+- `npm run superadmin -- create` - Create the superadmin (or `-- reset-password`)
 - `npm run verify-auth` - Verify authentication setup
 
 ### Deployment

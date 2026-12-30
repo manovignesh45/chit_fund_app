@@ -18,6 +18,7 @@ export async function GET(request: NextRequest) {
     registry: notificationClients,
     userId,
     expiresAt: await getSessionExpiry(request),
+    signedIn: async () => (await getActorUserId(request)) !== null,
     connected: async () => ({
       unreadCount: await prisma.notification.count({ where: { userId, read: false } }),
     }),

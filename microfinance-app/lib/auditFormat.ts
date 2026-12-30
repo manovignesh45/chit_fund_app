@@ -489,7 +489,7 @@ const TABLE_FIELD_LABELS: Record<string, Record<string, string>> = {
   LoanTopUp: { partnerId: 'Paid by' },
   PaymentSchedule: { dueDate: 'Due date', actualPaymentDate: 'Paid on' },
   Partner: { code: 'Code', isActive: 'Active' },
-  User: { role: 'Role', partnerId: 'Partner', dataOwnerId: 'Organisation owner', password: 'Password' },
+  User: { role: 'Role', partnerId: 'Partner', dataOwnerId: 'Organisation owner', password: 'Password', pendingEmail: 'New email (not verified yet)', emailVerifiedAt: 'Email verified' },
   LoanRecoveryEvent: { actorId: 'By', action: 'Action', reason: 'Reason', details: 'Details' },
 };
 
@@ -529,6 +529,7 @@ export const NOISE_FIELDS: Record<string, readonly string[]> = {
   Transaction: ['partnerBalance', 'totalBalance'],
   Loan: ['currentMonth', 'overdueAmount', 'missedPayments', 'nextPaymentDate'],
   ChitFund: ['currentMonth'],
+  User: ['sessionVersion'],
 };
 
 export function isHiddenField(table: string, field: string, mode: 'diff' | 'record' = 'diff'): boolean {
@@ -817,6 +818,8 @@ export function describeEvent(event: Pick<AuditEvent, 'primary' | 'rowCount' | '
       const why = str(details.reason)?.replace(/-/g, ' ');
       return `failed sign-in${who ? ` as ${who}` : ''}${why ? ` (${why})` : ''}`;
     }
+    if (action === 'user.send-verification') return `emailed a verification link to ${str(details.email) ?? 'a login'}${details.name ? ` for ${details.name}` : ''}`;
+    if (action === 'user.password-link') return `${details.delivery === 'email' ? `emailed a password link to ${str(details.email)}` : 'created a password link to share'}${details.name ? ` for ${details.name}` : ''}`;
     if (action === 'transactions.recalculate-balances') {
       const count = typeof details.count === 'number' ? ` (${details.count.toLocaleString('en-IN')} ${details.count === 1 ? 'transaction' : 'transactions'})` : '';
       return `recalculated running balances${count}`;
@@ -843,6 +846,11 @@ export function describeEvent(event: Pick<AuditEvent, 'primary' | 'rowCount' | '
   if (action === 'template.archive') return `archived ${target}`;
   if (action === 'contribution.balance-payment') return `recorded a balance payment for ${target}${context}${amount}`;
   if (action === 'user.set-password') return `set the password of ${target}`;
+  if (action === 'user.reset-password') return `set a new password for ${target} with a password link`;
+  if (action === 'user.create-superadmin') return `created the superadmin ${target} on the server`;
+  if (action === 'user.reset-superadmin-password') return `reset the superadmin password of ${target} on the server`;
+  if (action === 'user.change-email') return `changed the email of ${target}`;
+  if (action === 'user.verify-email') return `verified the email of ${target}`;
   if (action === 'user.change-password') return `changed the password of ${target}`;
   if (action === 'chitfund.member.add' && row.tableName === 'Member') return `added ${target} to ${refLabel('ChitFund', data.chitFundId, refs)}`;
   if (action === 'chitfund.member.remove' && row.tableName === 'Member') return `removed ${target} from ${refLabel('ChitFund', data.chitFundId, refs)}`;

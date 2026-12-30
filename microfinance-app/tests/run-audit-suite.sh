@@ -42,6 +42,7 @@ export AUDIT_TEST_DB="$DB"
 # Belt and braces: anything that falls back to DATABASE_URL gets the suite DB, and mail and
 # schedulers are pinned to inert values (Prisma's .env loader fills in anything left unset).
 export DATABASE_URL="$(db_url "$DB")"
+export TEST_DATABASE_URL="$DATABASE_URL"
 export SMTP_HOST=127.0.0.1 SMTP_PORT=9 SMTP_SECURE=false SMTP_USER=x SMTP_PASS=x \
   SMTP_FROM=test@example.invalid SMTP_FROM_NAME=test DEFAULT_EMAIL_RECIPIENTS=test@example.invalid \
   AUTO_MONTHLY_EMAIL_ENABLED=false AUTO_WEEKLY_EMAIL_ENABLED=false EMAIL_RECOVERY_ENABLED=false \
@@ -63,6 +64,7 @@ SUITES=(
   "test-audit-wiring-chits.js --integration"
   "test-audit-wiring-admin.js --integration"
   "test-audit-no-db-source.js --integration"
+  "test-account-links.js --integration"
   "test-loan-delete-doc-charge.js --integration"
   "test-audit-delete-reason.js --integration"
   "test-audit-triggers.js --integration"

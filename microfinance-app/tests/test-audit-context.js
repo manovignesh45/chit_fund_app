@@ -97,6 +97,8 @@ test('auditContext: token -> actor / owner / partner, user agent cap, ip, reques
   // Pre-fill the name cache so no database lookup is attempted in unit mode.
   await getActorName(5, async () => 'Owner Olivia');
   await getActorName(9, async () => 'Partner Pat');
+  // Likewise the session check of lib/auth: both logins exist and are signed in.
+  for (const id of [5, 9]) globalThis.__sessionVersions.set(id, { version: 0, expires: Date.now() + 60_000 });
   const ua = 'Mozilla/5.0 (X11; Linux) ' + 'A'.repeat(400);
   const admin = await auditContext(request('http://l/api/loans?action=delete&reason=dup', {
     auth: token({ id: 5 }), headers: { 'user-agent': ua, 'x-forwarded-for': '1.1.1.1, 203.0.113.7' },

@@ -67,7 +67,6 @@ This application is a full-stack solution for managing microfinance operations a
    DATABASE_URL="mysql://username:password@host:port/database"
    JWT_SECRET="your-secret-key-for-jwt-encryption"
    ADMIN_EMAIL="admin@example.com"
-   ADMIN_PASSWORD="REDACTED"
    ```
 
 4. **Set up the database**
@@ -75,9 +74,9 @@ This application is a full-stack solution for managing microfinance operations a
    ```bash
    npx prisma migrate dev
    ```
-   - Seed the database with initial data (optional)
+   - Create the superadmin (asks for the name, email and password)
    ```bash
-   npm run seed
+   npm run superadmin -- create
    ```
 
 5. **Start the development server**
@@ -86,10 +85,7 @@ This application is a full-stack solution for managing microfinance operations a
    ```
    - The application will be available at http://localhost:3000
 
-6. **Login with default admin credentials**
-   - Email: admin@example.com
-   - Password: AMFadmin2020
-   - It's recommended to change these credentials after first login
+6. **Sign in** with the superadmin account you created. There is no default account or password.
 
 ### Database Configuration
 
@@ -129,7 +125,6 @@ microfinance-app
 │   └── prisma.ts         # Prisma client instance
 ├── prisma                # Prisma ORM configuration
 │   ├── schema.prisma     # Database schema
-│   └── seed.ts           # Database seeding script
 ├── public                # Static assets
 ├── scripts               # Utility scripts for deployment and optimization
 ├── styles                # Global styles
@@ -176,9 +171,8 @@ The application uses JWT-based authentication with the following security featur
 - Middleware protection for all non-public routes
 - Environment variable configuration for sensitive data
 
-Default admin credentials are stored in environment variables:
-- Email: `ADMIN_EMAIL` (default: admin@example.com)
-- Password: `ADMIN_PASSWORD` (default: AMFadmin2020)
+The superadmin is created, and its password reset, only on the server (`scripts/superadmin.ts`, see
+`microfinance-app/docs/DEPLOY.md`). There is no default account or password.
 
 ## Dashboard
 
