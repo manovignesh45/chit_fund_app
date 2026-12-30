@@ -1,4 +1,5 @@
-import { createHmac, randomUUID, timingSafeEqual } from 'crypto';
+import { randomUUID } from 'crypto';
+import { readSigned, signValue } from './signedValue';
 
 /**
  * Pauses sign-in to an account after repeated wrong passwords, whatever address they come from
@@ -52,25 +53,11 @@ export function clearAttempts(key: string): void {
 /** The count shared by every browser that has not signed in to the account before. */
 export const accountKey = (userId: number): string => `account:${userId}`;
 
-function sign(value: string): string {
-  const secret = process.env.JWT_SECRET;
-  if (!secret) throw new Error('JWT_SECRET must be set in the .env file');
-  return createHmac('sha256', secret).update(`known-device:${value}`).digest('base64url');
-}
-
 /** Cookie value that marks a browser as known for the account. */
-export function createDevice(userId: number): string {
-  const value = `${userId}.${randomUUID()}`;
-  return `${value}.${sign(value)}`;
-}
+export const createDevice = (userId: number): string => signValue('known-device', `${userId}.${randomUUID()}`);
 
 /** Which count an attempt on `userId` belongs to, given the browser's device cookie. */
 export function attemptKey(userId: number, device: string | undefined): string {
-  const [id, deviceId, signature] = device?.split('.') ?? [];
-  if (id === String(userId) && deviceId && signature) {
-    const expected = Buffer.from(sign(`${id}.${deviceId}`));
-    const given = Buffer.from(signature);
-    if (given.length === expected.length && timingSafeEqual(given, expected)) return `device:${id}.${deviceId}`;
-  }
-  return accountKey(userId);
+  const known = readSigned('known-device', device);
+  return known?.startsWith(`${userId}.`) ? `device:${known}` : accountKey(userId);
 }

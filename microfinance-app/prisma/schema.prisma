@@ -40,6 +40,18 @@ model User {
   dataOwner             User?              @relation("OrgMembers", fields: [dataOwnerId], references: [id])
   orgMembers            User[]             @relation("OrgMembers")
   accountLinks          AccountLink[]
+  twoStep               TwoStep?
+}
+
+/// Two-step login (lib/twoStep.ts). Not on User, whose rows the audit log copies.
+model TwoStep {
+  userId      Int       @id
+  secret      String // encrypted
+  enabledAt   DateTime? // null while being set up
+  lastStep    Int       @default(0) // time step of the last code used
+  backupCodes String[]  @default([]) // hashes of the unused ones
+  createdAt   DateTime  @default(now())
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 /// Single-use verify-email / set-password links (lib/accountLinks.ts). Holds only a token hash.

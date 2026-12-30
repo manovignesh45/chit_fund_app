@@ -66,6 +66,7 @@ SUITES=(
   "test-audit-no-db-source.js --integration"
   "test-account-links.js --integration"
   "test-login-security.js --integration"
+  "test-two-step.js --integration"
   "test-loan-delete-doc-charge.js --integration"
   "test-audit-delete-reason.js --integration"
   "test-audit-triggers.js --integration"

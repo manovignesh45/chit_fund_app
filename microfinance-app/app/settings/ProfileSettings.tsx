@@ -13,6 +13,7 @@ import { toast } from '@/lib/toast';
 import { authAPI } from '../../lib/api';
 import { usePartner } from '../contexts/PartnerContext';
 import PasswordInput from '../components/ui/PasswordInput';
+import TwoStepSettings from './TwoStepSettings';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -75,9 +76,12 @@ export default function ProfileSettings() {
       </FormSection>
 
       {profileLoading ? null : isPrimaryAdmin ? (
-        <FormSection title="Password" description="The superadmin's password can only be changed on the server, not from the app." columns={1}>
-          <p className="text-sm text-muted-foreground">Run the superadmin script in the server terminal (see docs/DEPLOY.md, &quot;Superadmin account&quot;).</p>
-        </FormSection>
+        <>
+          <TwoStepSettings />
+          <FormSection title="Password" description="The superadmin's password can only be changed on the server, not from the app." columns={1}>
+            <p className="text-sm text-muted-foreground">Run the superadmin script in the server terminal (see docs/DEPLOY.md, &quot;Superadmin account&quot;).</p>
+          </FormSection>
+        </>
       ) : (
         <FormSection title="Change password" description="Enter your current password to set a new one." columns={1}>
           <form onSubmit={handlePasswordSubmit} className="max-w-md space-y-4">
